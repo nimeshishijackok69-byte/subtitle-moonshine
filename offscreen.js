@@ -26,6 +26,7 @@ const END_SILENCE_SAMPLES = END_SILENCE_FRAMES * VAD_FRAME_SAMPLES;
 const SPECULATIVE_SILENCE_FRAMES = 11; // 11 * 32ms = 352ms > TAIL_PAD_SAMPLES (350ms)
 const SPECULATIVE_SILENCE_SAMPLES = SPECULATIVE_SILENCE_FRAMES * VAD_FRAME_SAMPLES;
 const INTERIM_SILENCE_SUPPRESS_SAMPLES = 6 * VAD_FRAME_SAMPLES; // 192ms: avoid doomed interim before speculative final
+const SPLIT_FINISH_MIN_SILENCE_SAMPLES = 6 * VAD_FRAME_SAMPLES; // 192ms: require real pause before split-finishing
 const VAD_ZERO_SILENCE_HANGOVER = 16; // ~512ms of exact zero audio lets Silero LSTM state decay safely
 const ANCHOR_PREROLL_SAMPLES = Math.round(0.40 * TARGET_SAMPLE_RATE); // 0.40s preroll (6,400 samples, 0ms added latency)
 const TAIL_PAD_SAMPLES = Math.round(0.35 * TARGET_SAMPLE_RATE); // 0.35s tail pad (5,600 samples, inside 480ms endpoint)
@@ -360,7 +361,7 @@ async function tickAnchoredUtterance(current) {
       }
       const now = current.ring.total;
       const decodeStart = u.anchorStart;
-      const maxWin = current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
+      const maxWin = u.maxUtteranceSamples || current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
       const windowLen = Math.min(now - decodeStart, maxWin);
       if (windowLen < MIN_UTTERANCE_SAMPLES) return null;
 
@@ -419,7 +420,8 @@ async function tickAnchoredUtterance(current) {
         decodedEnd: res.decodedEnd,
         emitOffsetSamples: res.emitOffsetSamples,
         captureEpoch: res.captureEpoch,
-        asrDurationMs: res.asrDurationMs
+        asrDurationMs: res.asrDurationMs,
+        hotwordTrie: null
       };
 
       const k = getLongestCommonPrefix(u.prevText, text);
@@ -481,11 +483,11 @@ function emitFinalFallback(current, u, audioSamples, captureEpoch, asrDurationMs
   });
 }
 
-function prepareFinalWindowPlan(current, u, endAbs, isSplit) {
-  const maxWin = current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
+function prepareFinalWindowPlan(current, u, endAbs, isSplit, tailCap = Infinity) {
+  const maxWin = u.maxUtteranceSamples || current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
   const end = isSplit
     ? Math.min(endAbs, u.anchorStart + maxWin, current.ring.total)
-    : Math.min(endAbs + TAIL_PAD_SAMPLES, u.anchorStart + maxWin, current.ring.total);
+    : Math.min(endAbs + TAIL_PAD_SAMPLES, u.anchorStart + maxWin, tailCap, current.ring.total);
   const telemetryEnd = isSplit ? end : Math.min(endAbs, end);
   const emitFrom = Math.max(u.emitFrom ?? u.anchorStart, current.lastFlushEnd || 0);
   if (end <= emitFrom) {
@@ -522,6 +524,7 @@ function prepareFinalWindowPlan(current, u, endAbs, isSplit) {
 
   const adopted = (!current.hotwordTrie &&
     u.lastCleanInterim &&
+    u.lastCleanInterim.hotwordTrie === null &&
     padLeft === 0 &&
     u.lastCleanInterim.decodeStart === actualStart &&
     u.lastCleanInterim.decodedEnd === end &&
@@ -545,14 +548,16 @@ function decodeWindowPlan(current, plan, isCancelled) {
   if (plan.empty) {
     return Promise.resolve({ empty: true, end: plan.end, telemetryEnd: plan.telemetryEnd });
   }
-  if (plan.adopted) {
+  const activeTrie = current.hotwordTrie || null;
+  if (plan.adopted && !activeTrie && plan.adopted.hotwordTrie === activeTrie) {
     return Promise.resolve({
       empty: false,
       text: plan.adopted.text,
       end: plan.end,
       telemetryEnd: plan.telemetryEnd,
       captureEpoch: plan.adopted.captureEpoch,
-      asrDurationMs: plan.adopted.asrDurationMs
+      asrDurationMs: plan.adopted.asrDurationMs,
+      hotwordTrie: activeTrie
     });
   }
   const captureEpoch = Date.now();
@@ -584,10 +589,11 @@ function decodeWindowPlan(current, plan, isCancelled) {
       }
     }
 
+    const usedHotwordTrie = current.hotwordTrie || null;
     const tAsrStart = performance.now();
     const resMeta = await runAsr(pcm, {
       emitOffsetSamples: plan.emitOffsetSamples,
-      hotwordTrie: current.hotwordTrie || null,
+      hotwordTrie: usedHotwordTrie,
       cacheKey: plan.cacheKey,
       session: current,
       withMeta: true
@@ -600,7 +606,8 @@ function decodeWindowPlan(current, plan, isCancelled) {
       end: plan.end,
       telemetryEnd: plan.telemetryEnd,
       captureEpoch,
-      asrDurationMs
+      asrDurationMs,
+      hotwordTrie: usedHotwordTrie
     };
   });
 }
@@ -626,18 +633,24 @@ function flushClosedUtterance(current, u, endAbs, options = {}) {
   clearDecodeTimer(u);
 
   const isSplit = Boolean(options.isSplit);
+  const tailCap = options.tailCap ?? Infinity;
+  if (isSplit && u.speculativeTask) {
+    u.specEpoch += 1;
+    u.speculativeTask = null;
+    u.specTargetEnd = -1;
+  }
   return (async () => {
     try {
       let decoded = null;
       if (!isSplit && u.speculativeTask && u.specTargetEnd === endAbs) {
         const spec = await u.speculativeTask;
-        if (spec && !spec.empty) {
+        if (spec && !spec.empty && spec.hotwordTrie === (current.hotwordTrie || null)) {
           decoded = spec;
         }
       }
 
       if (!decoded) {
-        const plan = prepareFinalWindowPlan(current, u, endAbs, isSplit);
+        const plan = prepareFinalWindowPlan(current, u, endAbs, isSplit, tailCap);
         if (plan.empty) {
           current.lastFlushEnd = Math.max(current.lastFlushEnd || 0, plan.end);
           await emitFinalFallback(current, u, plan.telemetryEnd, Date.now(), 0);
@@ -676,8 +689,8 @@ function flushClosedUtterance(current, u, endAbs, options = {}) {
   })();
 }
 
-function finishUtterance(current, endAbs) {
-  const u = current.utterance;
+function finishUtterance(current, endAbs, tailCap = Infinity) {
+  let u = current.utterance;
   const segmenter = current.segmenter;
   segmenter.speechActive = false;
   segmenter.candidateStart = -1;
@@ -685,7 +698,50 @@ function finishUtterance(current, endAbs) {
   segmenter.silenceSamples = 0;
   // Keep Silero LSTM state warm across pauses; only reset on stream start/stop.
   current.utterance = null;
-  return flushClosedUtterance(current, u, endAbs, { isSplit: false });
+  if (!u) return Promise.resolve();
+
+  const tasks = [];
+  while (u) {
+    const maxWin = u.maxUtteranceSamples || current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
+    if (endAbs <= u.anchorStart + maxWin) {
+      tasks.push(flushClosedUtterance(current, u, endAbs, { isSplit: false, tailCap }));
+      break;
+    }
+    const minSearch = u.emitFrom + SPLIT_SEARCH_MIN_SAMPLES;
+    const maxSearch = Math.min(endAbs - 2 * VAD_FRAME_SAMPLES, u.anchorStart + maxWin);
+    const valley = findBestSplitFrame(u.vadFrames, minSearch, maxSearch);
+    let splitEnd = valley
+      ? valley.end
+      : Math.min(endAbs - VAD_FRAME_SAMPLES, u.anchorStart + maxWin);
+    if (splitEnd <= u.emitFrom) {
+      splitEnd = Math.min(endAbs, u.anchorStart + maxWin);
+    }
+    if (splitEnd >= endAbs || splitEnd <= u.emitFrom) {
+      tasks.push(flushClosedUtterance(current, u, Math.min(endAbs, u.anchorStart + maxWin), { isSplit: false, tailCap }));
+      break;
+    }
+    const remainingFrames = u.vadFrames.filter((f) => f.start >= splitEnd);
+    tasks.push(flushClosedUtterance(current, u, splitEnd, { isSplit: true }));
+    const nextDecodeStart = Math.max(0, splitEnd - SPLIT_LEFT_CONTEXT_SAMPLES);
+    u = {
+      lineId: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+      anchorStart: nextDecodeStart,
+      emitFrom: splitEnd,
+      maxUtteranceSamples: current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES,
+      committed: "",
+      prevText: "",
+      lastCleanInterim: null,
+      hasEmittedInterim: false,
+      isDecoding: false,
+      closed: false,
+      timer: null,
+      speculativeTask: null,
+      specEpoch: 0,
+      specTargetEnd: -1,
+      vadFrames: remainingFrames
+    };
+  }
+  return tasks.length === 1 ? tasks[0] : Promise.all(tasks);
 }
 
 function findBestSplitFrame(vadFrames, minStart, maxEnd) {
@@ -708,7 +764,7 @@ function splitUtteranceAtValley(current, frameEnd) {
   const segmenter = current.segmenter;
   if (!u) return;
 
-  const maxWin = current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
+  const maxWin = u.maxUtteranceSamples || current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
   const minSearch = u.emitFrom + SPLIT_SEARCH_MIN_SAMPLES;
   const maxSearch = Math.min(frameEnd - 2 * VAD_FRAME_SAMPLES, u.anchorStart + maxWin);
   const valley = findBestSplitFrame(u.vadFrames, minSearch, maxSearch);
@@ -716,10 +772,11 @@ function splitUtteranceAtValley(current, frameEnd) {
     ? valley.end
     : Math.min(frameEnd, u.anchorStart + maxWin);
 
-  // If the chosen split point sits at or past the end of trailing speech,
-  // finalize instead of opening a phantom silent segment.
-  if (segmenter.silenceSamples > 0 && splitEnd >= segmenter.lastSpeechEnd) {
-    current.flushTask = finishUtterance(current, Math.min(segmenter.lastSpeechEnd, u.anchorStart + maxWin));
+  // If the chosen split point sits at or past the end of trailing speech after a
+  // real pause (not a momentary breath/plosive dip), finalize instead of opening
+  // a phantom silent segment. Cap tail pad to frameEnd so resumed audio isn't consumed.
+  if (segmenter.silenceSamples >= SPLIT_FINISH_MIN_SILENCE_SAMPLES && splitEnd >= segmenter.lastSpeechEnd) {
+    current.flushTask = finishUtterance(current, segmenter.lastSpeechEnd, frameEnd);
     return;
   }
 
@@ -733,6 +790,7 @@ function splitUtteranceAtValley(current, frameEnd) {
     lineId: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
     anchorStart: nextDecodeStart,
     emitFrom: splitEnd,
+    maxUtteranceSamples: current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES,
     committed: "",
     prevText: "",
     lastCleanInterim: null,
@@ -771,6 +829,7 @@ function handleVadFrame(current, probability, rms, frameStart, frameEnd) {
           lineId: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
           anchorStart: decodeStart,
           emitFrom,
+          maxUtteranceSamples: current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES,
           committed: "",
           prevText: "",
           lastCleanInterim: null,
@@ -815,7 +874,8 @@ function handleVadFrame(current, probability, rms, frameStart, frameEnd) {
     current.flushTask = finishUtterance(current, segmenter.lastSpeechEnd);
   } else {
     const splitTrigger = current.effectiveSplitTriggerSamples || SPLIT_TRIGGER_SAMPLES;
-    if (frameEnd - segmenter.anchorStart >= splitTrigger) {
+    const windowAnchor = u ? u.anchorStart : segmenter.anchorStart;
+    if (frameEnd - windowAnchor >= splitTrigger) {
       splitUtteranceAtValley(current, frameEnd);
     } else if (u && !u.speculativeTask && segmenter.silenceSamples >= SPECULATIVE_SILENCE_SAMPLES) {
       startSpeculativeFinal(current, u, segmenter.lastSpeechEnd);
@@ -1058,6 +1118,8 @@ let stopInFlight = null;
 let startRequestId = 0;
 let pendingStarts = 0;
 let sessionEpoch = 0;
+let awaitingCapturePicker = false;
+let stopRequestedDuringPicker = false;
 
 async function stopSession(options = {}) {
   // Bump first, before any await or the null-session early return: this is
@@ -1072,6 +1134,13 @@ async function stopSession(options = {}) {
     const finalState = options.finalState || STATE.IDLE;
     const silentFinalState = Boolean(options.silentFinalState);
     if (!session) {
+      if (!silentFinalState && awaitingCapturePicker) {
+        stopRequestedDuringPicker = true;
+        if (offscreenState !== STATE.STOPPING) {
+          await setState(STATE.STOPPING);
+        }
+        return;
+      }
       offscreenState = finalState;
       if (!silentFinalState) await setState(finalState);
       return;
@@ -1168,11 +1237,16 @@ async function startSession(tabId, config) {
         await setState(STATE.AWAITING_CAPTURE_PERMISSION);
         if (sessionEpoch !== myEpoch) throw epochAbort;
 
-        displayStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { displaySurface: "browser" },
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-          selfBrowserSurface: "exclude", systemAudio: "include", surfaceSwitching: "include"
-        });
+        awaitingCapturePicker = true;
+        try {
+          displayStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { displaySurface: "browser" },
+            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+            selfBrowserSurface: "exclude", systemAudio: "include", surfaceSwitching: "include"
+          });
+        } finally {
+          awaitingCapturePicker = false;
+        }
         if (sessionEpoch !== myEpoch) {
           displayStream.getTracks().forEach((t) => t.stop());
           throw epochAbort;
@@ -1321,6 +1395,12 @@ async function startSession(tabId, config) {
     }
   } finally {
     pendingStarts -= 1;
+    if (pendingStarts === 0 && stopRequestedDuringPicker && !session) {
+      stopRequestedDuringPicker = false;
+      if (offscreenState !== STATE.IDLE && offscreenState !== STATE.ERROR) {
+        await setState(STATE.IDLE);
+      }
+    }
   }
 }
 
@@ -1334,7 +1414,15 @@ function boundedWait(promise) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) return false;
   if (msg?.target !== "offscreen") return false;
-  if(msg.type===MSG.START) { startSession(msg.tabId, msg.config); sendResponse({ok:true}); return false; }
+  if (msg.type === MSG.START) {
+    if (awaitingCapturePicker) {
+      sendResponse({ ok: false, error: "A capture picker is already open. Finish or cancel it first." });
+      return false;
+    }
+    startSession(msg.tabId, msg.config);
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg.type === MSG.STOP) {
     // External Stop must invalidate any queued Start waiting on startInFlight
     // (internal stopSession() calls inside startSession must not bump this).
@@ -1348,7 +1436,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.config && "hotwords" in msg.config) {
       pendingConfigHotwords = msg.config.hotwords;
       if (session) {
-        session.hotwordTrie = getHotwordTrie(msg.config.hotwords);
+        const prevTrie = session.hotwordTrie || null;
+        const nextTrie = getHotwordTrie(msg.config.hotwords);
+        session.hotwordTrie = nextTrie;
+        if (prevTrie !== (nextTrie || null) && session.utterance?.speculativeTask) {
+          session.utterance.specEpoch += 1;
+          session.utterance.speculativeTask = null;
+          session.utterance.specTargetEnd = -1;
+        }
       }
     }
     sendResponse({ ok: true });

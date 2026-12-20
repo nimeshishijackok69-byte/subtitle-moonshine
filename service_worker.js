@@ -344,7 +344,13 @@ async function startSession({ tabId, config }) {
     if (startEpoch !== myStartEpoch) {
       return { ok: false, error: "Session start was cancelled." };
     }
-    if ((liveStatus?.hasSession || liveStatus?.starting) && liveStatus.state !== STATE.IDLE && liveStatus.state !== STATE.ERROR) {
+    if (liveStatus?.starting && liveStatus.state !== STATE.ERROR) {
+      return {
+        ok: false,
+        error: "A session start is already in progress. Finish or cancel the tab picker first."
+      };
+    }
+    if (liveStatus?.hasSession && liveStatus.state !== STATE.IDLE && liveStatus.state !== STATE.ERROR) {
       return {
         ok: false,
         error: "A session is already running. Click Stop, then start again."
