@@ -1016,6 +1016,7 @@ function getStatus() {
     state: offscreenState,
     hasSession: Boolean(session),
     starting: pendingStarts > 0,
+    awaitingCapturePicker,
     tabId: session?.tabId || null,
     droppedChunks: session?.pcmDropped || 0
   };
@@ -1024,20 +1025,11 @@ function getStatus() {
 const OVERLAY_FAIL_WINDOW_MS = 10000;
 const AUDIO_RESUME_RETRIES = 2;
 const AUDIO_RESUME_TIMEOUT_MS = 1500;
+const AUDIO_RESUME_RETRY_DELAY_MS = 150;
+const PCM_WATCHDOG_INTERVAL_MS = 1000;
+const PCM_STALL_TIMEOUT_MS = 5000;
 
-function raceTimeout(promise, timeoutMs) {
-  let timer = null;
-  return Promise.race([
-    Promise.resolve(promise),
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve(undefined), timeoutMs);
-    })
-  ]).finally(() => {
-    if (timer !== null) clearTimeout(timer);
-  });
-}
-
-function waitForAudioRunning(ctx, timeoutMs) {
+function attemptResumeOnce(ctx, timeoutMs, attempt) {
   if (ctx.state === "running") return Promise.resolve(true);
   if (ctx.state === "closed") return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -1055,23 +1047,77 @@ function waitForAudioRunning(ctx, timeoutMs) {
     };
     const timer = setTimeout(() => finish(ctx.state === "running"), timeoutMs);
     ctx.addEventListener?.("statechange", onChange);
+    // Attach rejection handling directly so a late rejection after timeout is never unhandled.
+    Promise.resolve()
+      .then(() => ctx.resume())
+      .then(
+        () => {
+          if (ctx.state === "running") finish(true);
+          else if (ctx.state === "closed") finish(false);
+        },
+        (err) => {
+          if (!done) console.warn(`[AudioContext] resume attempt ${attempt + 1} failed:`, err);
+          finish(false);
+        }
+      );
   });
 }
 
-async function ensureAudioContextRunning(ctx, current) {
-  for (let attempt = 0; attempt <= AUDIO_RESUME_RETRIES; attempt += 1) {
-    if (!ctx || session !== current || intentionalStop || current.stopping || ctx.state === "closed") {
-      return false;
-    }
-    if (ctx.state === "running") return true;
-    try {
-      await raceTimeout(ctx.resume(), AUDIO_RESUME_TIMEOUT_MS);
-    } catch (err) {
-      console.warn(`[AudioContext] resume attempt ${attempt + 1} failed:`, err);
-    }
-    if (await waitForAudioRunning(ctx, AUDIO_RESUME_TIMEOUT_MS)) return true;
+function ensureAudioContextRunning(ctx, current) {
+  if (!ctx || session !== current || intentionalStop || current.stopping || ctx.state === "closed") {
+    return Promise.resolve(false);
   }
-  return ctx.state === "running";
+  if (ctx.state === "running") return Promise.resolve(true);
+  if (current.resumePromise) return current.resumePromise;
+
+  const task = (async () => {
+    for (let attempt = 0; attempt <= AUDIO_RESUME_RETRIES; attempt += 1) {
+      if (!ctx || session !== current || intentionalStop || current.stopping || ctx.state === "closed") {
+        return false;
+      }
+      if (ctx.state === "running") return true;
+      const ok = await attemptResumeOnce(ctx, AUDIO_RESUME_TIMEOUT_MS, attempt);
+      if (ok) {
+        current.lastPcmAt = performance.now();
+        return true;
+      }
+      if (attempt < AUDIO_RESUME_RETRIES && ctx.state !== "closed") {
+        await new Promise((resolve) => setTimeout(resolve, AUDIO_RESUME_RETRY_DELAY_MS));
+      }
+    }
+    return ctx.state === "running";
+  })().finally(() => {
+    if (current.resumePromise === task) current.resumePromise = null;
+  });
+  current.resumePromise = task;
+  return task;
+}
+
+function stopPcmWatchdog(cur) {
+  if (!cur?.pcmWatchdogTimer) return;
+  clearInterval(cur.pcmWatchdogTimer);
+  cur.pcmWatchdogTimer = null;
+}
+
+function startPcmWatchdog(current, audioTrack) {
+  stopPcmWatchdog(current);
+  current.lastPcmAt = performance.now();
+  current.pcmWatchdogTimer = setInterval(async () => {
+    if (session !== current || intentionalStop || current.stopping) {
+      stopPcmWatchdog(current);
+      return;
+    }
+    if (current.resumePromise || current.audioContext?.state !== "running" || audioTrack?.readyState !== "live") {
+      return;
+    }
+    const stalledMs = performance.now() - (current.lastPcmAt || 0);
+    if (stalledMs >= PCM_STALL_TIMEOUT_MS) {
+      stopPcmWatchdog(current);
+      DIAG.record("audio", "error", `no PCM received for ${Math.round(stalledMs)}ms`);
+      await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
+      await reportError("AUDIO_STALLED", "Audio capture stopped receiving samples from the browser.");
+    }
+  }, PCM_WATCHDOG_INTERVAL_MS);
 }
 
 async function forwardTranscript(tabId, event) {
@@ -1086,10 +1132,18 @@ async function forwardTranscript(tabId, event) {
   if (current && session === current && !intentionalStop && !current.stopping) {
     if (resp?.ok) {
       current.overlayFailCount = 0;
-      current.overlayFailSince = 0;
+      current.overlayFailSince = null;
+      current.overlayLastFailAt = null;
     } else {
-      const now = Date.now();
-      if (!current.overlayFailSince) current.overlayFailSince = now;
+      const now = performance.now();
+      // Reset the outage window if the previous failure was older than the window
+      // so a single transient hiccup after recovery/silence doesn't abort immediately.
+      if (current.overlayFailSince === null ||
+          (current.overlayLastFailAt !== null && now - current.overlayLastFailAt > OVERLAY_FAIL_WINDOW_MS)) {
+        current.overlayFailSince = now;
+        current.overlayFailCount = 0;
+      }
+      current.overlayLastFailAt = now;
       const reason = resp?.error || "no response from service worker";
       if (event.action === MSG.TRANSCRIPT_FINAL) {
         current.overlayFailCount = (current.overlayFailCount || 0) + 1;
@@ -1107,6 +1161,7 @@ async function forwardTranscript(tabId, event) {
 // ─── Session lifecycle ──────────────────────────────────────────────
 async function disposeSessionResources(cur) {
   clearDecodeTimer(cur.utterance);
+  stopPcmWatchdog(cur);
   try { cur.workletNode?.port?.close(); cur.sourceNode?.disconnect();
     cur.workletNode?.disconnect(); cur.silenceNode?.disconnect(); } catch{}
   try { if(cur.audioContext?.state!=="closed") await cur.audioContext.close(); } catch{}
@@ -1316,8 +1371,11 @@ async function startSession(tabId, config) {
           flushTask: null,
           lastFlushEnd: 0,
           overlayFailCount: 0,
-          overlayFailSince: 0,
-          resuming: false,
+          overlayFailSince: null,
+          overlayLastFailAt: null,
+          resumePromise: null,
+          lastPcmAt: performance.now(),
+          pcmWatchdogTimer: null,
           stopping: false
         };
         const current = session;
@@ -1328,10 +1386,9 @@ async function startSession(tabId, config) {
           if (session === current && !intentionalStop) stopSession();
         });
         audioContext.addEventListener("statechange", () => {
-          if (session === current && !intentionalStop && !current.stopping && !current.resuming &&
+          if (session === current && !intentionalStop && !current.stopping && !current.resumePromise &&
               (audioContext.state === "suspended" || audioContext.state === "interrupted")) {
             DIAG.mark("audio", `context ${audioContext.state}; resuming`);
-            current.resuming = true;
             ensureAudioContextRunning(audioContext, current)
               .catch(() => false)
               .then(async (running) => {
@@ -1339,14 +1396,12 @@ async function startSession(tabId, config) {
                   await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
                   await reportError("AUDIO_SUSPENDED", "Audio capture was suspended by the browser.");
                 }
-              })
-              .finally(() => {
-                if (session === current) current.resuming = false;
               });
           }
         });
         workletNode.port.onmessage = (e) => {
           if (e.data?.type !== MSG.PCM_CHUNK || session !== current) return;
+          current.lastPcmAt = performance.now();
           enqueuePcm(current, e.data.buffer);
         };
 
@@ -1357,13 +1412,7 @@ async function startSession(tabId, config) {
 
         // Confirm AudioContext is actually running before reporting LISTENING.
         if (current.audioContext.state !== "running") {
-          current.resuming = true;
-          let running = false;
-          try {
-            running = await ensureAudioContextRunning(current.audioContext, current);
-          } finally {
-            current.resuming = false;
-          }
+          const running = await ensureAudioContextRunning(current.audioContext, current);
           if (sessionEpoch !== myEpoch || session !== current || current.stopping) {
             return;
           }
@@ -1374,6 +1423,7 @@ async function startSession(tabId, config) {
           }
         }
 
+        startPcmWatchdog(current, audioTrack);
         await setState(STATE.LISTENING);
       } catch (err) {
         if (!session) await disposeSessionResources({ displayStream, audioContext, workletNode, sourceNode, silenceNode });

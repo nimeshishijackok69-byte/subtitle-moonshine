@@ -85,22 +85,24 @@ function withFlushFinalsLock(task) {
   return run;
 }
 
-function flushPendingFinals(tabId, sendFn, skipLineId = null) {
-  return withFlushFinalsLock(async () => {
-    while (pendingFinals.length > 0 && pendingFinals[0].tabId === tabId) {
-      const head = pendingFinals[0];
-      if (skipLineId && head.event.lineId === skipLineId) {
-        pendingFinals.shift();
-        continue;
-      }
-      const ok = await sendFn(toTranscriptPayload(head.event));
-      if (!ok) return false;
-      if (pendingFinals[0] === head) {
-        pendingFinals.shift();
-      }
+async function flushPendingFinalsUnlocked(tabId, sendFn, skipLineId = null) {
+  while (pendingFinals.length > 0 && pendingFinals[0].tabId === tabId) {
+    const head = pendingFinals[0];
+    if (skipLineId && head.event.lineId === skipLineId) {
+      pendingFinals.shift();
+      continue;
     }
-    return true;
-  });
+    const ok = await sendFn(toTranscriptPayload(head.event));
+    if (!ok) return false;
+    if (pendingFinals[0] === head) {
+      pendingFinals.shift();
+    }
+  }
+  return true;
+}
+
+function flushPendingFinals(tabId, sendFn, skipLineId = null) {
+  return withFlushFinalsLock(() => flushPendingFinalsUnlocked(tabId, sendFn, skipLineId));
 }
 let startEpoch = 0;
 const OFFSCREEN_KEEP_WARM_MS = 5 * 60 * 1000;
@@ -345,9 +347,16 @@ async function startSession({ tabId, config }) {
       return { ok: false, error: "Session start was cancelled." };
     }
     if (liveStatus?.starting && liveStatus.state !== STATE.ERROR) {
+      const pickerOpen = Boolean(
+        liveStatus.awaitingCapturePicker ||
+        liveStatus.state === STATE.AWAITING_CAPTURE_PERMISSION ||
+        liveStatus.state === STATE.STOPPING
+      );
       return {
         ok: false,
-        error: "A session start is already in progress. Finish or cancel the tab picker first."
+        error: pickerOpen
+          ? "A session start is already in progress. Finish or cancel the tab picker first."
+          : "A session start is already in progress. Click Stop, then start again."
       };
     }
     if (liveStatus?.hasSession && liveStatus.state !== STATE.IDLE && liveStatus.state !== STATE.ERROR) {
@@ -619,6 +628,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         cancelOffscreenTeardown();
         currentState = STATE.ERROR;
         activeTabId = null;
+        pendingFinals = [];
         // Mirror error/state and close offscreen BEFORE broadcasting ERROR to
         // popup so a quick user retry sees the closed document cleanly.
         const failure = {
@@ -645,36 +655,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case MSG.OFFSCREEN_TRANSCRIPT:
         if (!message.tabId) return { ok: false, error: "No target tab." };
-        if (overlayBlockedTab === message.tabId && Date.now() < overlayBlockedUntil) {
-          queuePendingFinal(message.tabId, message.event);
-          return { ok: false, error: lastTabMessageError || "Overlay unavailable (cooldown)." };
-        }
-        try {
-          await flushPendingFinals(
-            message.tabId,
-            async (payload) => {
-              await ensureOverlayAndSend(message.tabId, payload);
-              return true;
-            },
-            message.event?.action === MSG.TRANSCRIPT_FINAL ? message.event.lineId : null
-          );
-          await ensureOverlayAndSend(message.tabId, toTranscriptPayload(message.event));
-          reportedOverlayAccessTab = null;
-          if (overlayBlockedTab === message.tabId) {
-            overlayBlockedTab = null;
-            overlayBlockedUntil = 0;
+        return withFlushFinalsLock(async () => {
+          if (overlayBlockedTab === message.tabId && Date.now() < overlayBlockedUntil) {
+            queuePendingFinal(message.tabId, message.event);
+            return { ok: false, error: lastTabMessageError || "Overlay unavailable (cooldown)." };
           }
-        } catch (error) {
-          overlayBlockedTab = message.tabId;
-          overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
-          queuePendingFinal(message.tabId, message.event);
-          if (reportedOverlayAccessTab !== message.tabId) {
-            reportedOverlayAccessTab = message.tabId;
-            DIAG.record("sw", "warn", `overlay delivery failed for tab ${message.tabId}: ${error.message}`);
+          try {
+            await flushPendingFinalsUnlocked(
+              message.tabId,
+              async (payload) => {
+                await ensureOverlayAndSend(message.tabId, payload);
+                return true;
+              },
+              message.event?.action === MSG.TRANSCRIPT_FINAL ? message.event.lineId : null
+            );
+            await ensureOverlayAndSend(message.tabId, toTranscriptPayload(message.event));
+            reportedOverlayAccessTab = null;
+            if (overlayBlockedTab === message.tabId) {
+              overlayBlockedTab = null;
+              overlayBlockedUntil = 0;
+            }
+          } catch (error) {
+            overlayBlockedTab = message.tabId;
+            overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
+            queuePendingFinal(message.tabId, message.event);
+            if (reportedOverlayAccessTab !== message.tabId) {
+              reportedOverlayAccessTab = message.tabId;
+              DIAG.record("sw", "warn", `overlay delivery failed for tab ${message.tabId}: ${error.message}`);
+            }
+            return { ok: false, error: error.message };
           }
-          return { ok: false, error: error.message };
-        }
-        return { ok: true };
+          return { ok: true };
+        });
 
       case MSG.OFFSCREEN_CLEAR_INTERIM:
         if (message.tabId) {
@@ -712,17 +724,30 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 
   injectContentScript(tabId)
     .then(async () => {
+      if (tabId !== activeTabId || currentState === STATE.IDLE || currentState === STATE.ERROR) {
+        return;
+      }
       if (lastOverlayConfig) {
         await sendToTab(tabId, {
           type: MSG.APPLY_SETTINGS,
           config: lastOverlayConfig
         });
       }
-      const flushed = await flushPendingFinals(tabId, (payload) => sendToTab(tabId, payload));
-      if (!flushed) {
-        overlayBlockedTab = tabId;
-        overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
-      }
+      await withFlushFinalsLock(async () => {
+        if (tabId !== activeTabId || currentState === STATE.IDLE || currentState === STATE.ERROR) {
+          return;
+        }
+        const flushed = await flushPendingFinalsUnlocked(tabId, async (payload) => {
+          if (tabId !== activeTabId || currentState === STATE.IDLE || currentState === STATE.ERROR) {
+            return false;
+          }
+          return sendToTab(tabId, payload);
+        });
+        if (!flushed && tabId === activeTabId && currentState !== STATE.IDLE && currentState !== STATE.ERROR) {
+          overlayBlockedTab = tabId;
+          overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
+        }
+      });
     })
     .catch(() => {});
 });
