@@ -77,18 +77,30 @@ function toTranscriptPayload(event) {
   };
 }
 
-async function flushPendingFinals(tabId, sendFn, skipLineId = null) {
-  while (pendingFinals.length > 0 && pendingFinals[0].tabId === tabId) {
-    const head = pendingFinals[0];
-    if (skipLineId && head.event.lineId === skipLineId) {
-      pendingFinals.shift();
-      continue;
+let flushFinalsMutex = Promise.resolve();
+
+function withFlushFinalsLock(task) {
+  const run = flushFinalsMutex.then(task, task);
+  flushFinalsMutex = run.then(() => {}, () => {});
+  return run;
+}
+
+function flushPendingFinals(tabId, sendFn, skipLineId = null) {
+  return withFlushFinalsLock(async () => {
+    while (pendingFinals.length > 0 && pendingFinals[0].tabId === tabId) {
+      const head = pendingFinals[0];
+      if (skipLineId && head.event.lineId === skipLineId) {
+        pendingFinals.shift();
+        continue;
+      }
+      const ok = await sendFn(toTranscriptPayload(head.event));
+      if (!ok) return false;
+      if (pendingFinals[0] === head) {
+        pendingFinals.shift();
+      }
     }
-    const ok = await sendFn(toTranscriptPayload(head.event));
-    if (!ok) return false;
-    pendingFinals.shift();
-  }
-  return true;
+    return true;
+  });
 }
 let startEpoch = 0;
 const OFFSCREEN_KEEP_WARM_MS = 5 * 60 * 1000;

@@ -961,7 +961,6 @@ function getStatus() {
   };
 }
 
-const MAX_CONSECUTIVE_FINAL_FAILS = 3;
 const OVERLAY_FAIL_WINDOW_MS = 10000;
 const AUDIO_RESUME_RETRIES = 2;
 const AUDIO_RESUME_TIMEOUT_MS = 1500;
@@ -1037,7 +1036,7 @@ async function forwardTranscript(tabId, event) {
         DIAG.record("offscreen", "warn", `final delivery failed (${current.overlayFailCount}): ${reason}`);
       }
       const outageMs = now - current.overlayFailSince;
-      if (current.overlayFailCount >= MAX_CONSECUTIVE_FINAL_FAILS || outageMs >= OVERLAY_FAIL_WINDOW_MS) {
+      if (outageMs >= OVERLAY_FAIL_WINDOW_MS) {
         await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
         await reportError("OVERLAY_UNAVAILABLE", reason);
       }
