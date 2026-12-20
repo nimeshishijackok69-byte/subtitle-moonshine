@@ -59,7 +59,8 @@
     SW_BOOT_ID: "sw.bootId",
     SW_UPDATED_AT: "sw.updatedAt",
     SW_BOOTS: "sw.boots",
-    SW_LAST_ERROR: "sw.lastError"
+    SW_LAST_ERROR: "sw.lastError",
+    SW_PENDING_FINALS: "sw.pendingFinals"
   });
 
   const SESSION_DIAGNOSTIC_KEYS = Object.freeze([

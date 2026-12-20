@@ -581,7 +581,8 @@ async function load() {
       setStatus(STATE.IDLE, "Open a video tab to start");
       els.start.disabled = true;
     } else {
-      setStatus(state);
+      const warning = typeof status.warning === "string" ? status.warning : "";
+      setStatus(state, warning, { isError: Boolean(warning) });
     }
   }
 }
@@ -677,7 +678,8 @@ chrome.runtime.onMessage.addListener((message) => {
     if (message.state === STATE.IDLE || message.state === STATE.ERROR) {
       userInitiatedStart = false;
     }
-    setStatus(message.state);
+    const warning = typeof message.warning === "string" ? message.warning : "";
+    setStatus(message.state, warning, { isError: Boolean(warning) });
   }
 
   if (message?.type === MSG.ERROR) {

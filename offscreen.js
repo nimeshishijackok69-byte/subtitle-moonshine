@@ -7,7 +7,14 @@ const {
   isUsableTranscript,
   parseTokenTable,
   buildHotwordTrie,
-  decodeSenseVoice
+  decodeSenseVoice,
+  createSegmenter,
+  findBestSplitFrame,
+  createUtteranceState,
+  planSplit,
+  planFinishChunks,
+  planFinalWindow,
+  stepSegmenter
 } = globalThis.LIVE_CORE;
 const DIAG = globalThis.LIVE_DIAG;
 DIAG.install();
@@ -262,15 +269,26 @@ async function runAsr(pcm, options = {}) {
   return decoded.text;
 }
 
-function createSegmenter() {
+function getSegmenterConfig(current) {
   return {
-    speechActive: false,
-    candidateStart: -1,
-    speechRun: 0,
-    speechStart: 0,
-    anchorStart: 0,
-    lastSpeechEnd: 0,
-    silenceSamples: 0
+    vadFrameSamples: VAD_FRAME_SAMPLES,
+    speechThreshold: VAD_SPEECH_THRESHOLD,
+    continueThreshold: VAD_CONTINUE_THRESHOLD,
+    speechOnsetFrames: VAD_SPEECH_ONSET_FRAMES,
+    endSilenceSamples: END_SILENCE_SAMPLES,
+    speculativeSilenceSamples: SPECULATIVE_SILENCE_SAMPLES,
+    anchorPrerollSamples: ANCHOR_PREROLL_SAMPLES,
+    tailPadSamples: TAIL_PAD_SAMPLES,
+    minUtteranceSamples: MIN_UTTERANCE_SAMPLES,
+    splitSearchMinSamples: SPLIT_SEARCH_MIN_SAMPLES,
+    splitTriggerSamples: SPLIT_TRIGGER_SAMPLES,
+    splitLeftContextSamples: SPLIT_LEFT_CONTEXT_SAMPLES,
+    splitFinishMinSilenceSamples: SPLIT_FINISH_MIN_SILENCE_SAMPLES,
+    maxUtteranceSamples: MAX_UTTERANCE_SAMPLES,
+    lfrFrameSamples: LFR_FRAME_SAMPLES,
+    effectiveSplitTriggerSamples: current.effectiveSplitTriggerSamples,
+    effectiveMaxUtteranceSamples: current.effectiveMaxUtteranceSamples,
+    lastFlushEnd: current.lastFlushEnd || 0
   };
 }
 
@@ -484,64 +502,18 @@ function emitFinalFallback(current, u, audioSamples, captureEpoch, asrDurationMs
 }
 
 function prepareFinalWindowPlan(current, u, endAbs, isSplit, tailCap = Infinity) {
-  const maxWin = u.maxUtteranceSamples || current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
-  const end = isSplit
-    ? Math.min(endAbs, u.anchorStart + maxWin, current.ring.total)
-    : Math.min(endAbs + TAIL_PAD_SAMPLES, u.anchorStart + maxWin, tailCap, current.ring.total);
-  const telemetryEnd = isSplit ? end : Math.min(endAbs, end);
-  const emitFrom = Math.max(u.emitFrom ?? u.anchorStart, current.lastFlushEnd || 0);
-  if (end <= emitFrom) {
-    return { empty: true, end, telemetryEnd };
-  }
-
-  // Widen short windows backwards into real preceding audio aligned to LFR stride
-  // so SenseVoice receives >=1s context with exact skipFrames alignment.
-  let decodeStart = u.anchorStart;
-  if (end - decodeStart < MIN_UTTERANCE_SAMPLES) {
-    const targetDecodeStart = Math.max(0, end - MIN_UTTERANCE_SAMPLES);
-    if (emitFrom > targetDecodeStart && emitFrom <= end) {
-      const backFrames = Math.ceil((emitFrom - targetDecodeStart) / LFR_FRAME_SAMPLES);
-      decodeStart = Math.max(0, emitFrom - backFrames * LFR_FRAME_SAMPLES);
-    } else {
-      decodeStart = targetDecodeStart;
-    }
-  }
-
-  const oldest = current.ring.total - current.ring.size;
-  const readStart = Math.max(oldest, decodeStart);
-  const availLen = Math.max(0, end - readStart);
-  if (availLen === 0) {
-    return { empty: true, end, telemetryEnd };
-  }
-  const rawPadLeft = availLen < MIN_UTTERANCE_SAMPLES ? MIN_UTTERANCE_SAMPLES - availLen : 0;
-  // Round left silence padding up to an exact LFR frame stride so skipFrames
-  // never discards real speech samples at the boundary.
-  const padLeft = rawPadLeft > 0
-    ? Math.ceil(rawPadLeft / LFR_FRAME_SAMPLES) * LFR_FRAME_SAMPLES
-    : 0;
-  const actualStart = readStart;
-  const emitOffsetSamples = padLeft + Math.max(0, emitFrom - actualStart);
-
-  const adopted = (!current.hotwordTrie &&
-    u.lastCleanInterim &&
-    u.lastCleanInterim.hotwordTrie === null &&
-    padLeft === 0 &&
-    u.lastCleanInterim.decodeStart === actualStart &&
-    u.lastCleanInterim.decodedEnd === end &&
-    u.lastCleanInterim.emitOffsetSamples === emitOffsetSamples)
-    ? u.lastCleanInterim
-    : null;
-
-  return {
-    empty: false,
-    end,
-    telemetryEnd,
-    actualStart,
-    padLeft,
-    emitOffsetSamples,
-    adopted,
-    cacheKey: `${current.id}:${actualStart}:${padLeft}`
-  };
+  return planFinalWindow({
+    u,
+    endAbs,
+    isSplit,
+    tailCap,
+    ringTotal: current.ring.total,
+    ringSize: current.ring.size,
+    lastFlushEnd: current.lastFlushEnd || 0,
+    hotwordTrie: current.hotwordTrie || null,
+    sessionId: current.id,
+    cfg: getSegmenterConfig(current)
+  });
 }
 
 function decodeWindowPlan(current, plan, isCancelled) {
@@ -689,8 +661,12 @@ function flushClosedUtterance(current, u, endAbs, options = {}) {
   })();
 }
 
+function makeLineId() {
+  return Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+}
+
 function finishUtterance(current, endAbs, tailCap = Infinity) {
-  let u = current.utterance;
+  const u = current.utterance;
   const segmenter = current.segmenter;
   segmenter.speechActive = false;
   segmenter.candidateStart = -1;
@@ -700,63 +676,17 @@ function finishUtterance(current, endAbs, tailCap = Infinity) {
   current.utterance = null;
   if (!u) return Promise.resolve();
 
-  const tasks = [];
-  while (u) {
-    const maxWin = u.maxUtteranceSamples || current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
-    if (endAbs <= u.anchorStart + maxWin) {
-      tasks.push(flushClosedUtterance(current, u, endAbs, { isSplit: false, tailCap }));
-      break;
-    }
-    const minSearch = u.emitFrom + SPLIT_SEARCH_MIN_SAMPLES;
-    const maxSearch = Math.min(endAbs - 2 * VAD_FRAME_SAMPLES, u.anchorStart + maxWin);
-    const valley = findBestSplitFrame(u.vadFrames, minSearch, maxSearch);
-    let splitEnd = valley
-      ? valley.end
-      : Math.min(endAbs - VAD_FRAME_SAMPLES, u.anchorStart + maxWin);
-    if (splitEnd <= u.emitFrom) {
-      splitEnd = Math.min(endAbs, u.anchorStart + maxWin);
-    }
-    if (splitEnd >= endAbs || splitEnd <= u.emitFrom) {
-      tasks.push(flushClosedUtterance(current, u, Math.min(endAbs, u.anchorStart + maxWin), { isSplit: false, tailCap }));
-      break;
-    }
-    const remainingFrames = u.vadFrames.filter((f) => f.start >= splitEnd);
-    tasks.push(flushClosedUtterance(current, u, splitEnd, { isSplit: true }));
-    const nextDecodeStart = Math.max(0, splitEnd - SPLIT_LEFT_CONTEXT_SAMPLES);
-    u = {
-      lineId: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
-      anchorStart: nextDecodeStart,
-      emitFrom: splitEnd,
-      maxUtteranceSamples: current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES,
-      committed: "",
-      prevText: "",
-      lastCleanInterim: null,
-      hasEmittedInterim: false,
-      isDecoding: false,
-      closed: false,
-      timer: null,
-      speculativeTask: null,
-      specEpoch: 0,
-      specTargetEnd: -1,
-      vadFrames: remainingFrames
-    };
-  }
+  const chunks = planFinishChunks({
+    u,
+    endAbs,
+    tailCap,
+    cfg: getSegmenterConfig(current),
+    makeLineId
+  });
+  const tasks = chunks.map((chunk) =>
+    flushClosedUtterance(current, chunk.u, chunk.endAbs, { isSplit: chunk.isSplit, tailCap: chunk.tailCap })
+  );
   return tasks.length === 1 ? tasks[0] : Promise.all(tasks);
-}
-
-function findBestSplitFrame(vadFrames, minStart, maxEnd) {
-  let bestFrame = null;
-  let bestScore = Infinity;
-  for (let i = 0; i < vadFrames.length; i += 1) {
-    const f = vadFrames[i];
-    if (f.start < minStart || f.end > maxEnd) continue;
-    const score = f.prob * 10 + f.rms;
-    if (score < bestScore) {
-      bestScore = score;
-      bestFrame = f;
-    }
-  }
-  return bestFrame;
 }
 
 function splitUtteranceAtValley(current, frameEnd) {
@@ -764,122 +694,56 @@ function splitUtteranceAtValley(current, frameEnd) {
   const segmenter = current.segmenter;
   if (!u) return;
 
-  const maxWin = u.maxUtteranceSamples || current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES;
-  const minSearch = u.emitFrom + SPLIT_SEARCH_MIN_SAMPLES;
-  const maxSearch = Math.min(frameEnd - 2 * VAD_FRAME_SAMPLES, u.anchorStart + maxWin);
-  const valley = findBestSplitFrame(u.vadFrames, minSearch, maxSearch);
-  const splitEnd = valley
-    ? valley.end
-    : Math.min(frameEnd, u.anchorStart + maxWin);
-
-  // If the chosen split point sits at or past the end of trailing speech after a
-  // real pause (not a momentary breath/plosive dip), finalize instead of opening
-  // a phantom silent segment. Cap tail pad to frameEnd so resumed audio isn't consumed.
-  if (segmenter.silenceSamples >= SPLIT_FINISH_MIN_SILENCE_SAMPLES && splitEnd >= segmenter.lastSpeechEnd) {
-    current.flushTask = finishUtterance(current, segmenter.lastSpeechEnd, frameEnd);
+  const decision = planSplit(u, segmenter, frameEnd, getSegmenterConfig(current));
+  if (decision.action === "finish") {
+    current.flushTask = finishUtterance(current, decision.endAbs, decision.tailCap);
     return;
   }
 
-  const remainingFrames = u.vadFrames.filter((f) => f.start >= splitEnd);
-  current.flushTask = flushClosedUtterance(current, u, splitEnd, { isSplit: true });
-
-  const nextDecodeStart = Math.max(0, splitEnd - SPLIT_LEFT_CONTEXT_SAMPLES);
-  segmenter.anchorStart = splitEnd;
-
-  current.utterance = {
-    lineId: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
-    anchorStart: nextDecodeStart,
-    emitFrom: splitEnd,
+  current.flushTask = flushClosedUtterance(current, u, decision.splitEnd, { isSplit: true });
+  segmenter.anchorStart = decision.nextAnchorStart;
+  current.utterance = createUtteranceState({
+    lineId: makeLineId(),
+    anchorStart: decision.nextDecodeStart,
+    emitFrom: decision.splitEnd,
     maxUtteranceSamples: current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES,
-    committed: "",
-    prevText: "",
-    lastCleanInterim: null,
-    hasEmittedInterim: false,
-    isDecoding: false,
-    closed: false,
-    timer: null,
-    speculativeTask: null,
-    specEpoch: 0,
-    specTargetEnd: -1,
-    vadFrames: remainingFrames
-  };
+    vadFrames: decision.remainingFrames
+  });
   scheduleFirstTick(current);
 }
 
 function handleVadFrame(current, probability, rms, frameStart, frameEnd) {
   const segmenter = current.segmenter;
-
-  if (!segmenter.speechActive) {
-    if (probability >= VAD_SPEECH_THRESHOLD) {
-      if (segmenter.speechRun === 0) segmenter.candidateStart = frameStart;
-      segmenter.speechRun += 1;
-      if (segmenter.speechRun >= VAD_SPEECH_ONSET_FRAMES) {
-        segmenter.speechActive = true;
-        segmenter.speechStart = segmenter.candidateStart;
-        const rawAnchor = Math.max(0, segmenter.candidateStart - ANCHOR_PREROLL_SAMPLES);
-        const emitFrom = Math.max(rawAnchor, current.lastFlushEnd || 0);
-        // Never leak left context across an actual endpoint gap; short segments
-        // widen cleanly on final flush with emitOffsetSamples masking.
-        const decodeStart = emitFrom;
-        segmenter.anchorStart = emitFrom;
-        segmenter.lastSpeechEnd = frameEnd;
-        segmenter.silenceSamples = 0;
-
-        current.utterance = {
-          lineId: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
-          anchorStart: decodeStart,
-          emitFrom,
-          maxUtteranceSamples: current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES,
-          committed: "",
-          prevText: "",
-          lastCleanInterim: null,
-          hasEmittedInterim: false,
-          isDecoding: false,
-          closed: false,
-          timer: null,
-          speculativeTask: null,
-          specEpoch: 0,
-          specTargetEnd: -1,
-          vadFrames: [{ start: frameStart, end: frameEnd, prob: probability, rms }]
-        };
-        scheduleFirstTick(current);
-      }
-    } else {
-      segmenter.speechRun = 0;
-      segmenter.candidateStart = -1;
-    }
-    return;
-  }
-
   const u = current.utterance;
-  if (u) {
-    u.vadFrames.push({ start: frameStart, end: frameEnd, prob: probability, rms });
+  const step = stepSegmenter(
+    segmenter,
+    u,
+    { probability, rms, frameStart, frameEnd },
+    getSegmenterConfig(current)
+  );
+
+  if (step.cancelSpeculative && u?.speculativeTask) {
+    u.specEpoch += 1;
+    u.speculativeTask = null;
+    u.specTargetEnd = -1;
+    scheduleNextTick(current, u, 150);
   }
 
-  // Speech active: update end and silence
-  if (probability >= VAD_CONTINUE_THRESHOLD) {
-    segmenter.lastSpeechEnd = frameEnd;
-    segmenter.silenceSamples = 0;
-    if (u?.speculativeTask) {
-      u.specEpoch += 1;
-      u.speculativeTask = null;
-      u.specTargetEnd = -1;
-      scheduleNextTick(current, u, 150);
-    }
-  } else {
-    segmenter.silenceSamples += VAD_FRAME_SAMPLES;
-  }
-
-  if (segmenter.silenceSamples >= END_SILENCE_SAMPLES) {
-    current.flushTask = finishUtterance(current, segmenter.lastSpeechEnd);
-  } else {
-    const splitTrigger = current.effectiveSplitTriggerSamples || SPLIT_TRIGGER_SAMPLES;
-    const windowAnchor = u ? u.anchorStart : segmenter.anchorStart;
-    if (frameEnd - windowAnchor >= splitTrigger) {
-      splitUtteranceAtValley(current, frameEnd);
-    } else if (u && !u.speculativeTask && segmenter.silenceSamples >= SPECULATIVE_SILENCE_SAMPLES) {
-      startSpeculativeFinal(current, u, segmenter.lastSpeechEnd);
-    }
+  if (step.action === "onset") {
+    current.utterance = createUtteranceState({
+      lineId: makeLineId(),
+      anchorStart: step.anchorStart,
+      emitFrom: step.emitFrom,
+      maxUtteranceSamples: current.effectiveMaxUtteranceSamples || MAX_UTTERANCE_SAMPLES,
+      vadFrames: [step.initialFrame]
+    });
+    scheduleFirstTick(current);
+  } else if (step.action === "finish") {
+    current.flushTask = finishUtterance(current, step.endAbs, step.tailCap);
+  } else if (step.action === "split") {
+    splitUtteranceAtValley(current, step.frameEnd);
+  } else if (step.action === "speculative") {
+    startSpeculativeFinal(current, u, step.endAbs);
   }
 }
 
@@ -1099,6 +963,137 @@ function stopPcmWatchdog(cur) {
   cur.pcmWatchdogTimer = null;
 }
 
+const OVERLAY_DEGRADED_WARNING = "Overlay unavailable — audio still capturing";
+const AUDIO_RECOVERING_WARNING = "Audio suspended — recovering...";
+
+function setWarning(warning) {
+  return sendMsg({ type: MSG.OFFSCREEN_STATE, state: offscreenState, warning });
+}
+
+function attachAudioGraphListeners(current, audioContext, workletNode, audioTrack) {
+  audioContext.addEventListener("statechange", () => {
+    if (session !== current || current.audioContext !== audioContext ||
+        intentionalStop || current.stopping || current.resumePromise) {
+      return;
+    }
+    if (audioContext.state === "suspended" || audioContext.state === "interrupted") {
+      DIAG.mark("audio", `context ${audioContext.state}; resuming`);
+      recoverAudio(current, audioTrack, "AUDIO_SUSPENDED", "Audio capture was suspended by the browser.");
+    }
+  });
+  workletNode.port.onmessage = (e) => {
+    if (e.data?.type !== MSG.PCM_CHUNK || session !== current || current.workletNode !== workletNode) return;
+    current.lastPcmAt = performance.now();
+    enqueuePcm(current, e.data.buffer);
+  };
+}
+
+async function rebuildAudioGraph(current, audioTrack) {
+  if (current.audioRebuilt || !audioTrack || audioTrack.readyState !== "live" ||
+      session !== current || intentionalStop || current.stopping) {
+    return false;
+  }
+  current.audioRebuilt = true;
+  DIAG.mark("audio", "rebuilding AudioContext graph");
+  await setWarning(AUDIO_RECOVERING_WARNING);
+
+  const oldContext = current.audioContext;
+  const oldSource = current.sourceNode;
+  const oldWorklet = current.workletNode;
+  const oldSilence = current.silenceNode;
+  // Clear pointer before closing old context so its statechange is ignored.
+  current.audioContext = null;
+  current.sourceNode = null;
+  current.workletNode = null;
+  current.silenceNode = null;
+  try {
+    oldWorklet?.port?.close();
+    oldSource?.disconnect();
+    oldWorklet?.disconnect();
+    oldSilence?.disconnect();
+  } catch {}
+  try {
+    if (oldContext && oldContext.state !== "closed") await oldContext.close();
+  } catch {}
+
+  if (session !== current || intentionalStop || current.stopping || audioTrack.readyState !== "live") {
+    return false;
+  }
+
+  let audioContext = null, sourceNode = null, workletNode = null, silenceNode = null;
+  try {
+    audioContext = new AudioContext();
+    await audioContext.audioWorklet.addModule(chrome.runtime.getURL("audio-worklet.js"));
+    if (session !== current || intentionalStop || current.stopping || audioTrack.readyState !== "live") {
+      try { if (audioContext.state !== "closed") await audioContext.close(); } catch {}
+      return false;
+    }
+    const captureStream = new MediaStream([audioTrack]);
+    sourceNode = audioContext.createMediaStreamSource(captureStream);
+    workletNode = new AudioWorkletNode(audioContext, "pcm-capture-processor", {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+      processorOptions: {
+        targetSampleRate: TARGET_SAMPLE_RATE, chunkMs: current.config?.chunkMs || DEFAULTS.chunkMs
+      }
+    });
+    silenceNode = audioContext.createGain();
+    silenceNode.gain.value = 0;
+    sourceNode.connect(workletNode);
+    workletNode.connect(silenceNode);
+    silenceNode.connect(audioContext.destination);
+
+    current.captureStream = captureStream;
+    current.audioContext = audioContext;
+    current.sourceNode = sourceNode;
+    current.workletNode = workletNode;
+    current.silenceNode = silenceNode;
+    attachAudioGraphListeners(current, audioContext, workletNode, audioTrack);
+
+    const running = await ensureAudioContextRunning(audioContext, current);
+    if (!running || session !== current || intentionalStop || current.stopping) {
+      return false;
+    }
+    current.lastPcmAt = performance.now();
+    await setWarning(current.overlayDegraded ? OVERLAY_DEGRADED_WARNING : "");
+    startPcmWatchdog(current, audioTrack);
+    return true;
+  } catch (err) {
+    console.warn("[AudioContext] graph rebuild failed:", err);
+    try {
+      workletNode?.port?.close();
+      sourceNode?.disconnect();
+      workletNode?.disconnect();
+      silenceNode?.disconnect();
+      if (audioContext && audioContext.state !== "closed") await audioContext.close();
+    } catch {}
+    return false;
+  }
+}
+
+async function recoverAudio(current, audioTrack, errorCode, errorMessage) {
+  if (current.recoveringAudio || session !== current || intentionalStop || current.stopping) return;
+  current.recoveringAudio = true;
+  try {
+    await setWarning(AUDIO_RECOVERING_WARNING);
+    const resumed = errorCode === "AUDIO_SUSPENDED"
+      ? await ensureAudioContextRunning(current.audioContext, current)
+      : false;
+    if (resumed) {
+      current.lastPcmAt = performance.now();
+      await setWarning(current.overlayDegraded ? OVERLAY_DEGRADED_WARNING : "");
+      return;
+    }
+    const rebuilt = await rebuildAudioGraph(current, audioTrack);
+    if (rebuilt) return;
+    if (session === current && !intentionalStop && !current.stopping) {
+      await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
+      await reportError(errorCode, errorMessage);
+    }
+  } finally {
+    if (session === current) current.recoveringAudio = false;
+  }
+}
+
 function startPcmWatchdog(current, audioTrack) {
   stopPcmWatchdog(current);
   current.lastPcmAt = performance.now();
@@ -1107,15 +1102,15 @@ function startPcmWatchdog(current, audioTrack) {
       stopPcmWatchdog(current);
       return;
     }
-    if (current.resumePromise || current.audioContext?.state !== "running" || audioTrack?.readyState !== "live") {
+    if (current.resumePromise || current.recoveringAudio ||
+        current.audioContext?.state !== "running" || audioTrack?.readyState !== "live") {
       return;
     }
     const stalledMs = performance.now() - (current.lastPcmAt || 0);
     if (stalledMs >= PCM_STALL_TIMEOUT_MS) {
       stopPcmWatchdog(current);
-      DIAG.record("audio", "error", `no PCM received for ${Math.round(stalledMs)}ms`);
-      await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
-      await reportError("AUDIO_STALLED", "Audio capture stopped receiving samples from the browser.");
+      DIAG.record("audio", "warn", `no PCM received for ${Math.round(stalledMs)}ms; attempting recovery`);
+      await recoverAudio(current, audioTrack, "AUDIO_STALLED", "Audio capture stopped receiving samples from the browser.");
     }
   }, PCM_WATCHDOG_INTERVAL_MS);
 }
@@ -1134,6 +1129,10 @@ async function forwardTranscript(tabId, event) {
       current.overlayFailCount = 0;
       current.overlayFailSince = null;
       current.overlayLastFailAt = null;
+      if (current.overlayDegraded) {
+        current.overlayDegraded = false;
+        await setWarning(current.recoveringAudio ? AUDIO_RECOVERING_WARNING : "");
+      }
     } else {
       const now = performance.now();
       // Reset the outage window if the previous failure was older than the window
@@ -1150,9 +1149,10 @@ async function forwardTranscript(tabId, event) {
         DIAG.record("offscreen", "warn", `final delivery failed (${current.overlayFailCount}): ${reason}`);
       }
       const outageMs = now - current.overlayFailSince;
-      if (outageMs >= OVERLAY_FAIL_WINDOW_MS) {
-        await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
-        await reportError("OVERLAY_UNAVAILABLE", reason);
+      if (outageMs >= OVERLAY_FAIL_WINDOW_MS && !current.overlayDegraded) {
+        current.overlayDegraded = true;
+        DIAG.record("offscreen", "warn", `overlay degraded after ${Math.round(outageMs)}ms: ${reason}`);
+        await setWarning(OVERLAY_DEGRADED_WARNING);
       }
     }
   }
@@ -1373,7 +1373,10 @@ async function startSession(tabId, config) {
           overlayFailCount: 0,
           overlayFailSince: null,
           overlayLastFailAt: null,
+          overlayDegraded: false,
           resumePromise: null,
+          recoveringAudio: false,
+          audioRebuilt: false,
           lastPcmAt: performance.now(),
           pcmWatchdogTimer: null,
           stopping: false
@@ -1385,25 +1388,7 @@ async function startSession(tabId, config) {
           trackEnded = true;
           if (session === current && !intentionalStop) stopSession();
         });
-        audioContext.addEventListener("statechange", () => {
-          if (session === current && !intentionalStop && !current.stopping && !current.resumePromise &&
-              (audioContext.state === "suspended" || audioContext.state === "interrupted")) {
-            DIAG.mark("audio", `context ${audioContext.state}; resuming`);
-            ensureAudioContextRunning(audioContext, current)
-              .catch(() => false)
-              .then(async (running) => {
-                if (!running && session === current && !intentionalStop && !current.stopping) {
-                  await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
-                  await reportError("AUDIO_SUSPENDED", "Audio capture was suspended by the browser.");
-                }
-              });
-          }
-        });
-        workletNode.port.onmessage = (e) => {
-          if (e.data?.type !== MSG.PCM_CHUNK || session !== current) return;
-          current.lastPcmAt = performance.now();
-          enqueuePcm(current, e.data.buffer);
-        };
+        attachAudioGraphListeners(current, audioContext, workletNode, audioTrack);
 
         if (trackEnded || audioTrack.readyState === "ended" || sessionEpoch !== myEpoch || session !== current || current.stopping) {
           await stopSession();

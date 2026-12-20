@@ -822,9 +822,9 @@
   // folder. Inspect the isolated world ("JavaScript context: Extension")
   // in DevTools for stats; nothing here is exposed page-side.
 
-  chrome.runtime.onMessage.addListener((message, sender) => {
-    if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) return;
-    if (!message?.type) return;
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) return false;
+    if (!message?.type) return false;
 
     if (message.type === MSG.RESET_OVERLAY) {
       cancelDrag(false);
@@ -834,12 +834,14 @@
       savePosition(null);
       ensureRoot();
       applySettings(state.settings);
-      return;
+      sendResponse({ ok: true, dismissed: false });
+      return false;
     }
 
     if (message.type === MSG.APPLY_SETTINGS) {
       applySettings(message.config);
-      return;
+      sendResponse({ ok: true, dismissed: state.dismissed });
+      return false;
     }
 
     if (message.type === MSG.CLEAR_INTERIM) {
@@ -847,7 +849,8 @@
       state.activeLineId = null;
       state.activeLineText = "";
       renderLines();
-      return;
+      sendResponse({ ok: true, dismissed: state.dismissed });
+      return false;
     }
 
     if (message.type === MSG.CLEAR_ALL) {
@@ -873,11 +876,16 @@
       } else {
         renderLines();
       }
-      return;
+      sendResponse({ ok: true, dismissed: false });
+      return false;
     }
 
     if (message.type === MSG.DG_TRANSCRIPT) {
-      ensureRoot();
+      const root = ensureRoot();
+      if (state.dismissed && !root) {
+        sendResponse({ ok: true, rendered: false, dismissed: true });
+        return false;
+      }
       const text = message.text || "";
       const action = message.action || (message.isFinal ? ACTION.FINAL : ACTION.INTERIM);
       const lineId = message.lineId || "legacy";
@@ -887,7 +895,8 @@
       // Once a line is final, nothing from that line may touch the overlay again.
       if (message.lineId &&
           (state.finalizedLineId === message.lineId || state.finalizedLineIds.has(message.lineId))) {
-        return;
+        sendResponse({ ok: true, rendered: false, stale: true, dismissed: false });
+        return false;
       }
 
       // 1. Anchored In-Place Committer Model
@@ -984,8 +993,16 @@
           record.audioSeconds
         );
       }
-      return;
+      const rendered = Boolean(state.root && document.contains(state.root));
+      sendResponse({
+        ok: true,
+        rendered,
+        deferred: Boolean(state.pendingRender),
+        dismissed: Boolean(state.dismissed)
+      });
+      return false;
     }
+    return false;
   });
 
   ensureRoot();

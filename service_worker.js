@@ -44,6 +44,7 @@ let offscreenMutex = Promise.resolve();
 let creatingOffscreen = false;
 let activeTabId = null;
 let currentState = STATE.IDLE;
+let sessionWarning = "";
 let lastOverlayConfig = null;
 let lastTabMessageError = "";
 let reportedOverlayAccessTab = null;
@@ -52,6 +53,27 @@ let overlayBlockedUntil = 0;
 const MAX_PENDING_FINALS = 8;
 let pendingFinals = [];
 let startingSession = false;
+let lifecycleMutex = Promise.resolve();
+
+function withLifecycleLock(task) {
+  const run = lifecycleMutex.then(task, task);
+  lifecycleMutex = run.then(() => {}, () => {});
+  return run;
+}
+
+function persistPendingFinals() {
+  if (!pendingFinals.length) {
+    return chrome.storage.session.remove(STORAGE_KEYS.SW_PENDING_FINALS).catch(() => {});
+  }
+  return chrome.storage.session
+    .set({ [STORAGE_KEYS.SW_PENDING_FINALS]: pendingFinals.slice(-MAX_PENDING_FINALS) })
+    .catch(() => {});
+}
+
+function clearPendingFinals() {
+  pendingFinals = [];
+  persistPendingFinals();
+}
 
 function queuePendingFinal(tabId, event) {
   if (!event || event.action !== MSG.TRANSCRIPT_FINAL || !event.text) return;
@@ -62,6 +84,7 @@ function queuePendingFinal(tabId, event) {
   if (pendingFinals.length > MAX_PENDING_FINALS) {
     pendingFinals.splice(0, pendingFinals.length - MAX_PENDING_FINALS);
   }
+  persistPendingFinals();
 }
 
 function toTranscriptPayload(event) {
@@ -86,23 +109,26 @@ function withFlushFinalsLock(task) {
 }
 
 async function flushPendingFinalsUnlocked(tabId, sendFn, skipLineId = null) {
+  let changed = false;
   while (pendingFinals.length > 0 && pendingFinals[0].tabId === tabId) {
     const head = pendingFinals[0];
     if (skipLineId && head.event.lineId === skipLineId) {
       pendingFinals.shift();
+      changed = true;
       continue;
     }
     const ok = await sendFn(toTranscriptPayload(head.event));
-    if (!ok) return false;
+    if (!ok) {
+      if (changed) persistPendingFinals();
+      return false;
+    }
     if (pendingFinals[0] === head) {
       pendingFinals.shift();
+      changed = true;
     }
   }
+  if (changed) persistPendingFinals();
   return true;
-}
-
-function flushPendingFinals(tabId, sendFn, skipLineId = null) {
-  return withFlushFinalsLock(() => flushPendingFinalsUnlocked(tabId, sendFn, skipLineId));
 }
 let startEpoch = 0;
 const OFFSCREEN_KEEP_WARM_MS = 5 * 60 * 1000;
@@ -119,7 +145,8 @@ async function hydrateState() {
     const stored = await chrome.storage.session.get([
       STORAGE_KEYS.SW_STATE,
       STORAGE_KEYS.SW_TAB_ID,
-      STORAGE_KEYS.SW_OVERLAY_CONFIG
+      STORAGE_KEYS.SW_OVERLAY_CONFIG,
+      STORAGE_KEYS.SW_PENDING_FINALS
     ]);
     if (stored[STORAGE_KEYS.SW_OVERLAY_CONFIG] && !lastOverlayConfig) {
       lastOverlayConfig = stored[STORAGE_KEYS.SW_OVERLAY_CONFIG];
@@ -132,12 +159,18 @@ async function hydrateState() {
       if (await hasOffscreenDocument()) {
         activeTabId = savedTabId;
         currentState = savedState;
+        const savedFinals = stored[STORAGE_KEYS.SW_PENDING_FINALS];
+        if (Array.isArray(savedFinals) && savedFinals.length > 0) {
+          pendingFinals = savedFinals.slice(-MAX_PENDING_FINALS);
+        }
       } else if (savedState === STATE.ERROR) {
         currentState = STATE.ERROR;
         activeTabId = null;
+        clearPendingFinals();
       } else {
         currentState = STATE.IDLE;
         activeTabId = null;
+        clearPendingFinals();
         mirrorState();
       }
     }
@@ -299,7 +332,16 @@ async function injectContentScript(tabId) {
 
 async function sendToTab(tabId, message) {
   try {
-    await chrome.tabs.sendMessage(tabId, message);
+    const resp = await chrome.tabs.sendMessage(tabId, message);
+    if (resp && resp.ok === false) {
+      lastTabMessageError = resp.error || "Overlay rejected message.";
+      return false;
+    }
+    if (message?.type === MSG.DG_TRANSCRIPT && resp && resp.rendered === false &&
+        !resp.dismissed && !resp.deferred && !resp.stale) {
+      lastTabMessageError = "Overlay failed to render transcript.";
+      return false;
+    }
     lastTabMessageError = "";
     return true;
   } catch (error) {
@@ -390,7 +432,8 @@ async function startSession({ tabId, config }) {
     reportedOverlayAccessTab = null;
     overlayBlockedTab = null;
     overlayBlockedUntil = 0;
-    pendingFinals = [];
+    sessionWarning = "";
+    clearPendingFinals();
     activeTabId = tabId;
     lastOverlayConfig = overlayConfig;
     currentState = STATE.CREATING_OFFSCREEN;
@@ -446,14 +489,16 @@ async function startSession({ tabId, config }) {
 
 async function stopSession() {
   startEpoch += 1;
-  pendingFinals = [];
+  sessionWarning = "";
+  clearPendingFinals();
   if (!(await hasOffscreenDocument())) {
     currentState = STATE.IDLE;
     activeTabId = null;
     await mirrorState();
     chrome.runtime.sendMessage({
       type: MSG.STATE,
-      state: STATE.IDLE
+      state: STATE.IDLE,
+      warning: ""
     }).catch(() => {});
     return { ok: true };
   }
@@ -566,10 +611,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     await stateReady;
     switch (message.type) {
       case MSG.START_SESSION:
-        return startSession(message);
+        return withLifecycleLock(() => startSession(message));
 
       case MSG.STOP_SESSION:
-        return stopSession();
+        return withLifecycleLock(() => stopSession());
 
       case MSG.APPLY_SETTINGS:
         return applySettings(message);
@@ -595,6 +640,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ok: true,
           state: currentState,
           tabId: activeTabId,
+          warning: sessionWarning,
           lastError
         };
       }
@@ -603,55 +649,68 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return collectDiagnostics();
 
       case MSG.OFFSCREEN_STATE:
-        // Never allow a late STOPPING state transition to overwrite ERROR.
-        if (currentState === STATE.ERROR && message.state === STATE.STOPPING) {
+        return withLifecycleLock(async () => {
+          // Never allow a late STOPPING state transition to overwrite ERROR.
+          if (currentState === STATE.ERROR && message.state === STATE.STOPPING) {
+            return { ok: true };
+          }
+          currentState = message.state;
+          if ("warning" in message) {
+            sessionWarning = typeof message.warning === "string" ? message.warning : "";
+          } else if (message.state === STATE.IDLE || message.state === STATE.ERROR) {
+            sessionWarning = "";
+          }
+          if (message.state === STATE.IDLE) {
+            activeTabId = null;
+            sessionWarning = "";
+            scheduleOffscreenTeardown();
+          } else {
+            cancelOffscreenTeardown();
+          }
+          await mirrorState();
+          if (message.state === STATE.ERROR) {
+            sessionWarning = "";
+            await closeOffscreenDocumentIfPresent();
+          }
+          chrome.runtime.sendMessage({
+            type: MSG.STATE,
+            state: message.state,
+            warning: sessionWarning
+          }).catch(() => {});
           return { ok: true };
-        }
-        currentState = message.state;
-        if (message.state === STATE.IDLE) {
-          activeTabId = null;
-          scheduleOffscreenTeardown();
-        } else {
-          cancelOffscreenTeardown();
-        }
-        await mirrorState();
-        if (message.state === STATE.ERROR) {
-          await closeOffscreenDocumentIfPresent();
-        }
-        chrome.runtime.sendMessage({
-          type: MSG.STATE,
-          state: message.state
-        }).catch(() => {});
-        return { ok: true };
+        });
 
-      case MSG.OFFSCREEN_ERROR: {
-        cancelOffscreenTeardown();
-        currentState = STATE.ERROR;
-        activeTabId = null;
-        pendingFinals = [];
-        // Mirror error/state and close offscreen BEFORE broadcasting ERROR to
-        // popup so a quick user retry sees the closed document cleanly.
-        const failure = {
-          code: message.code || "UNKNOWN",
-          message: message.message || "",
-          stack: message.stack || "",
-          t: Date.now()
-        };
-        DIAG.attachError(failure.code, failure.message, failure.stack);
-        await mirrorError(failure);
-        await mirrorState();
-        await closeOffscreenDocumentIfPresent();
-        chrome.runtime.sendMessage({
-          type: MSG.STATE,
-          state: STATE.ERROR
-        }).catch(() => {});
-        chrome.runtime.sendMessage({
-          type: MSG.ERROR,
-          code: message.code,
-          message: message.message
-        }).catch(() => {});
-        return { ok: true };
-      }
+      case MSG.OFFSCREEN_ERROR:
+        return withLifecycleLock(async () => {
+          cancelOffscreenTeardown();
+          currentState = STATE.ERROR;
+          activeTabId = null;
+          sessionWarning = "";
+          clearPendingFinals();
+          // Mirror error/state and close offscreen BEFORE broadcasting ERROR to
+          // popup so a quick user retry sees the closed document cleanly.
+          const failure = {
+            code: message.code || "UNKNOWN",
+            message: message.message || "",
+            stack: message.stack || "",
+            t: Date.now()
+          };
+          DIAG.attachError(failure.code, failure.message, failure.stack);
+          await mirrorError(failure);
+          await mirrorState();
+          await closeOffscreenDocumentIfPresent();
+          chrome.runtime.sendMessage({
+            type: MSG.STATE,
+            state: STATE.ERROR,
+            warning: ""
+          }).catch(() => {});
+          chrome.runtime.sendMessage({
+            type: MSG.ERROR,
+            code: message.code,
+            message: message.message
+          }).catch(() => {});
+          return { ok: true };
+        });
 
       case MSG.OFFSCREEN_TRANSCRIPT:
         if (!message.tabId) return { ok: false, error: "No target tab." };
@@ -674,6 +733,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (overlayBlockedTab === message.tabId) {
               overlayBlockedTab = null;
               overlayBlockedUntil = 0;
+            }
+            if (sessionWarning && /overlay/i.test(sessionWarning)) {
+              sessionWarning = "";
+              chrome.runtime.sendMessage({
+                type: MSG.STATE,
+                state: currentState,
+                warning: ""
+              }).catch(() => {});
             }
           } catch (error) {
             overlayBlockedTab = message.tabId;
@@ -746,6 +813,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
         if (!flushed && tabId === activeTabId && currentState !== STATE.IDLE && currentState !== STATE.ERROR) {
           overlayBlockedTab = tabId;
           overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
+        } else if (flushed && sessionWarning && /overlay/i.test(sessionWarning)) {
+          sessionWarning = "";
+          chrome.runtime.sendMessage({
+            type: MSG.STATE,
+            state: currentState,
+            warning: ""
+          }).catch(() => {});
         }
       });
     })
@@ -756,9 +830,10 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   await stateReady;
   if (tabId === activeTabId) {
     activeTabId = null;
+    sessionWarning = "";
     overlayBlockedTab = null;
     overlayBlockedUntil = 0;
-    pendingFinals = [];
+    clearPendingFinals();
     await mirrorState();
     if (currentState !== STATE.IDLE && currentState !== STATE.ERROR) {
       await stopSession().catch(() => {});

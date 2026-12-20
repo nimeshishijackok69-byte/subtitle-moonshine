@@ -10,7 +10,7 @@ $zipPath = Join-Path (Split-Path $repo -Parent) "subtitle-moonshine-$version.zip
 
 $files = @(
   "manifest.json", "constants.js", "overlay.css", "service_worker.js", "offscreen.js", "offscreen.html",
-  "core\ring-buffer.js", "core\transcript-text.js", "core\ctc-decoder.js",
+  "core\ring-buffer.js", "core\transcript-text.js", "core\ctc-decoder.js", "core\segmenter.js",
   "contentScript.js", "popup.js", "popup.html", "popup.css", "audio-worklet.js",
   "diagnostics.js", "sensevoice-frontend.js", "README.md",
   "lib\ort.min.js", "lib\ort-wasm-simd-threaded.mjs", "lib\ort-wasm-simd-threaded.wasm",
