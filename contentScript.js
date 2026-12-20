@@ -719,7 +719,7 @@
   // ─── High-Precision Telemetry Store & Analysis Harness ──────────────
   function sanitizeCsvCell(val) {
     const str = String(val ?? "");
-    const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    const safe = /^[\s\u0000-\u001f\u007f]*[=+\-@＝＋－＠]/.test(str) ? `'${str}` : str;
     return `"${safe.replace(/"/g, '""')}"`;
   }
 
@@ -822,7 +822,8 @@
   // folder. Inspect the isolated world ("JavaScript context: Extension")
   // in DevTools for stats; nothing here is exposed page-side.
 
-  chrome.runtime.onMessage.addListener((message) => {
+  chrome.runtime.onMessage.addListener((message, sender) => {
+    if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) return;
     if (!message?.type) return;
 
     if (message.type === MSG.RESET_OVERLAY) {

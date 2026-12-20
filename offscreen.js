@@ -511,7 +511,12 @@ function prepareFinalWindowPlan(current, u, endAbs, isSplit) {
   if (availLen === 0) {
     return { empty: true, end, telemetryEnd };
   }
-  const padLeft = availLen < MIN_UTTERANCE_SAMPLES ? MIN_UTTERANCE_SAMPLES - availLen : 0;
+  const rawPadLeft = availLen < MIN_UTTERANCE_SAMPLES ? MIN_UTTERANCE_SAMPLES - availLen : 0;
+  // Round left silence padding up to an exact LFR frame stride so skipFrames
+  // never discards real speech samples at the boundary.
+  const padLeft = rawPadLeft > 0
+    ? Math.ceil(rawPadLeft / LFR_FRAME_SAMPLES) * LFR_FRAME_SAMPLES
+    : 0;
   const actualStart = readStart;
   const emitOffsetSamples = padLeft + Math.max(0, emitFrom - actualStart);
 
@@ -562,12 +567,12 @@ function decodeWindowPlan(current, plan, isCancelled) {
     }
     let pcm;
     if (plan.padLeft > 0) {
-      const padded = new Int16Array(MIN_UTTERANCE_SAMPLES);
       const rawPcm = current.ring.read(plan.actualStart, plan.end);
       if (!rawPcm || rawPcm.length === 0) {
         return { empty: true, end: plan.end, telemetryEnd: plan.telemetryEnd };
       }
-      padded.set(rawPcm, MIN_UTTERANCE_SAMPLES - rawPcm.length);
+      const padded = new Int16Array(plan.padLeft + rawPcm.length);
+      padded.set(rawPcm, plan.padLeft);
       pcm = padded;
     } else {
       if (current.pcmScratch.length < rawLen) {
@@ -1224,7 +1229,8 @@ function boundedWait(promise) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if(msg?.target !== "offscreen") return false;
+  if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) return false;
+  if (msg?.target !== "offscreen") return false;
   if(msg.type===MSG.START) { startSession(msg.tabId, msg.config); sendResponse({ok:true}); return false; }
   if (msg.type === MSG.STOP) {
     stopSession()

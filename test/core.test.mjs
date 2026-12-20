@@ -172,3 +172,43 @@ test("SenseVoiceFrontend incremental cache matches full compute", () => {
     assert.ok(Math.abs(inc.data[i] - fullCopy[i]) < 1e-5, `mismatch at ${i}`);
   }
 });
+
+test("hotword trie refunds incomplete prefix potential, blocks space bypass, and keeps max suffix hitBank", () => {
+  const { hotwordBeamIds } = require(path.join(repoRoot, "core/ctc-decoder.js"));
+  const table = parseTokenTable([
+    "<blank> 0",
+    "<unk> 1",
+    "<s> 2",
+    "▁ 3",
+    "東 4",
+    "京 5",
+    "都 6",
+    "別 7",
+    "<|Speech|> 8"
+  ].join("\n"));
+
+  // Space token between 東 and 京 must NOT earn 東京 boost.
+  const trieSpace = buildHotwordTrie("東京", table.reverse, table.spaceId);
+  const p1 = stepHotwordTrie(trieSpace, trieSpace, 4, 2.5);
+  const p2 = stepHotwordTrie(trieSpace, p1.nt, 3, 2.5);
+  const p3 = stepHotwordTrie(trieSpace, p2.nt, 5, 2.5);
+  assert.ok(Math.abs(p1.delta + p2.delta + p3.delta) < 1e-6);
+
+  // Nested 東京,東京都 + suffix 京都: 都 must keep at least 1.0 hitBank (from 京都), not just 1/3.
+  const trieNested = buildHotwordTrie("東京,東京都,京都", table.reverse, table.spaceId);
+  const n1 = stepHotwordTrie(trieNested, trieNested, 4, 2.5);
+  const n2 = stepHotwordTrie(trieNested, n1.nt, 5, 2.5);
+  const n3 = stepHotwordTrie(trieNested, n2.nt, 6, 2.5);
+  assert.ok(n3.delta >= 2.5 - 1e-6, `expected >= 2.5 at 都, got ${n3.delta}`);
+
+  // Incomplete prefix [東, 京] for hotword 東京都 must NOT beat slightly stronger organic [東, 別] once potential is refunded.
+  const trieInc = buildHotwordTrie("東京都", table.reverse, table.spaceId);
+  const V = 9;
+  const T = 2;
+  const logits = new Float32Array(T * V).fill(-10);
+  logits[0 * V + 4] = 0; // 東
+  logits[1 * V + 5] = 0; // 京 (incomplete hotword prefix)
+  logits[1 * V + 7] = 0.5; // 別 (higher acoustic score)
+  const ids = hotwordBeamIds(logits, 0, T, V, trieInc, 8, 8, 2.5);
+  assert.deepEqual(ids.map((x) => x.id), [4, 7]);
+});

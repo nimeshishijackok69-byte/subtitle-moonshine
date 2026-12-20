@@ -228,16 +228,16 @@ function getOverlayConfig(config) {
 
 async function injectContentScript(tabId) {
   try {
-    await Promise.all([
-      chrome.scripting.insertCSS({ target: { tabId }, files: ["overlay.css"] }).catch(() => {}),
-      chrome.scripting.executeScript({
-        target: { tabId },
-        files: [
-          "constants.js",
-          "contentScript.js"
-        ]
-      })
-    ]);
+    // Load overlay.css BEFORE executing contentScript.js so the overlay never
+    // mounts unstyled or silently loses its stylesheet during a navigation race.
+    await chrome.scripting.insertCSS({ target: { tabId }, files: ["overlay.css"] });
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: [
+        "constants.js",
+        "contentScript.js"
+      ]
+    });
   } catch (error) {
     throw new Error(`Unable to inject subtitle overlay: ${error.message}`);
   }
@@ -486,6 +486,9 @@ async function applySettings({ tabId, config }) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) {
+    return false;
+  }
   if (!message || message.target === "offscreen") {
     return false;
   }

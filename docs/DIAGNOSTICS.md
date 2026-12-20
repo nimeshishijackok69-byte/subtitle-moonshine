@@ -76,7 +76,7 @@ offscreen    ok 1ms
 session keys ok 1ms
 ```
 
-One line per channel the popup used, with outcome and latency. This section
+One line per channel the popup used, with outcome and latency (each channel probe times out after 1500 ms so a wedged context cannot hang Copy diagnostics). This section
 exists because the alternative — a bare `query failed` next to empty sections —
 is unanswerable. The three channels are independent:
 
@@ -228,7 +228,7 @@ nothing to the report.
 
 | What you see | Read | Usually means |
 |---|---|---|
-| `[queries]` has any `failed:` line | `[queries]` | That channel is the bug, not the pipeline. `worker: no response` = the worker answered nothing; `offscreen: Could not establish connection` = the document is gone. |
+| `[queries]` has any `failed:` line | `[queries]` | That channel is the bug, not the pipeline. `worker: no response` = the worker answered nothing; `timeout after 1500ms` = the context is wedged; `offscreen: Could not establish connection` = the document is gone. |
 | `[queries] worker: Unknown message type.` and `mirror keys none written` | `[service worker]` | The worker is running an older build than the popup and offscreen document. Reload the extension at `chrome://extensions` — pages re-read from disk on open, the worker only re-registers on reload. |
 | Red dot, `[START_FAILED] no available backend found` | `[errors]` | ORT cannot load its wasm artifact. Check the `lib/` companion files exist — this exact failure was a deleted `ort-wasm-simd-threaded.jsep.mjs`. |
 | Red dot, `[CAPTURE_DENIED]` | `[errors]` | The user cancelled the share picker. Not a bug. |

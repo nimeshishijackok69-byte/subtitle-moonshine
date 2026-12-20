@@ -180,7 +180,8 @@
           f = f.fail;
         }
         v.fail = f.children.get(tokId) || root;
-        v.hitBank = v.isEnd ? v.bank : (v.fail.hitBank || 0);
+        // Preserve the stronger hitBank when a nested extension terminates at the same token as a suffix hotword.
+        v.hitBank = v.isEnd ? Math.max(v.bank, v.fail.hitBank || 0) : (v.fail.hitBank || 0);
         queue.push(v);
       }
     }
@@ -189,10 +190,6 @@
   }
 
   function stepHotwordTrie(root, node, c, hwScale) {
-    const spaceId = root.spaceId ?? -1;
-    if (spaceId >= 0 && c === spaceId && node !== root && !node.children.has(c)) {
-      return { nt: node, delta: 0 };
-    }
     let cur = node;
     while (cur !== root && !cur.children.has(c)) {
       cur = cur.fail;
@@ -342,7 +339,18 @@
       beams = candidates;
     }
 
-    const best = beams[0];
+    // Refund any unbanked partial-match potential at window end so incomplete
+    // prefixes never retain free score over ordinary words.
+    let best = beams[0];
+    let bestFinal = best ? best.total - (best.trie?.pot || 0) * hwScale : NEG_INF;
+    for (let i = 1; i < beams.length; i += 1) {
+      const b = beams[i];
+      const finalScore = b.total - (b.trie?.pot || 0) * hwScale;
+      if (finalScore > bestFinal) {
+        bestFinal = finalScore;
+        best = b;
+      }
+    }
     const out = [];
     for (let cur = best; cur && cur.token !== -1; cur = cur.parent) {
       out.push({ id: cur.token, p: Math.exp(cur.lp) });
