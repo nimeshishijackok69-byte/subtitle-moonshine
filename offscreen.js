@@ -961,9 +961,22 @@ function getStatus() {
   };
 }
 
-const MAX_CONSECUTIVE_OVERLAY_FAILS = 5;
+const MAX_CONSECUTIVE_FINAL_FAILS = 3;
+const OVERLAY_FAIL_WINDOW_MS = 10000;
 const AUDIO_RESUME_RETRIES = 2;
-const AUDIO_RESUME_TIMEOUT_MS = 400;
+const AUDIO_RESUME_TIMEOUT_MS = 1500;
+
+function raceTimeout(promise, timeoutMs) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
 
 function waitForAudioRunning(ctx, timeoutMs) {
   if (ctx.state === "running") return Promise.resolve(true);
@@ -993,7 +1006,7 @@ async function ensureAudioContextRunning(ctx, current) {
     }
     if (ctx.state === "running") return true;
     try {
-      await ctx.resume();
+      await raceTimeout(ctx.resume(), AUDIO_RESUME_TIMEOUT_MS);
     } catch (err) {
       console.warn(`[AudioContext] resume attempt ${attempt + 1} failed:`, err);
     }
@@ -1014,15 +1027,19 @@ async function forwardTranscript(tabId, event) {
   if (current && session === current && !intentionalStop && !current.stopping) {
     if (resp?.ok) {
       current.overlayFailCount = 0;
-    } else if (resp?.ok === false) {
-      current.overlayFailCount = (current.overlayFailCount || 0) + 1;
+      current.overlayFailSince = 0;
+    } else {
+      const now = Date.now();
+      if (!current.overlayFailSince) current.overlayFailSince = now;
+      const reason = resp?.error || "no response from service worker";
       if (event.action === MSG.TRANSCRIPT_FINAL) {
-        DIAG.record("offscreen", "warn", `final delivery failed (${current.overlayFailCount}): ${resp.error || "unknown"}`);
+        current.overlayFailCount = (current.overlayFailCount || 0) + 1;
+        DIAG.record("offscreen", "warn", `final delivery failed (${current.overlayFailCount}): ${reason}`);
       }
-      if (current.overlayFailCount >= MAX_CONSECUTIVE_OVERLAY_FAILS) {
-        const msg = resp.error || "Subtitle overlay is unavailable in the target tab.";
+      const outageMs = now - current.overlayFailSince;
+      if (current.overlayFailCount >= MAX_CONSECUTIVE_FINAL_FAILS || outageMs >= OVERLAY_FAIL_WINDOW_MS) {
         await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
-        await reportError("OVERLAY_UNAVAILABLE", msg);
+        await reportError("OVERLAY_UNAVAILABLE", reason);
       }
     }
   }
@@ -1226,6 +1243,7 @@ async function startSession(tabId, config) {
           flushTask: null,
           lastFlushEnd: 0,
           overlayFailCount: 0,
+          overlayFailSince: 0,
           resuming: false,
           stopping: false
         };
@@ -1242,6 +1260,7 @@ async function startSession(tabId, config) {
             DIAG.mark("audio", `context ${audioContext.state}; resuming`);
             current.resuming = true;
             ensureAudioContextRunning(audioContext, current)
+              .catch(() => false)
               .then(async (running) => {
                 if (!running && session === current && !intentionalStop && !current.stopping) {
                   await stopSession({ finalState: STATE.ERROR, silentFinalState: true });

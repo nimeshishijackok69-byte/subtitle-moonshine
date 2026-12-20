@@ -49,8 +49,47 @@ let lastTabMessageError = "";
 let reportedOverlayAccessTab = null;
 let overlayBlockedTab = null;
 let overlayBlockedUntil = 0;
-let pendingFinal = null;
+const MAX_PENDING_FINALS = 8;
+let pendingFinals = [];
 let startingSession = false;
+
+function queuePendingFinal(tabId, event) {
+  if (!event || event.action !== MSG.TRANSCRIPT_FINAL || !event.text) return;
+  if (event.lineId && pendingFinals.some((item) => item.tabId === tabId && item.event.lineId === event.lineId)) {
+    return;
+  }
+  pendingFinals.push({ tabId, event });
+  if (pendingFinals.length > MAX_PENDING_FINALS) {
+    pendingFinals.splice(0, pendingFinals.length - MAX_PENDING_FINALS);
+  }
+}
+
+function toTranscriptPayload(event) {
+  return {
+    type: MSG.DG_TRANSCRIPT,
+    action: event.action,
+    lineId: event.lineId,
+    isFinal: event.isFinal,
+    text: event.text,
+    tail: event.tail,
+    ts: event.ts,
+    telemetry: event.telemetry
+  };
+}
+
+async function flushPendingFinals(tabId, sendFn, skipLineId = null) {
+  while (pendingFinals.length > 0 && pendingFinals[0].tabId === tabId) {
+    const head = pendingFinals[0];
+    if (skipLineId && head.event.lineId === skipLineId) {
+      pendingFinals.shift();
+      continue;
+    }
+    const ok = await sendFn(toTranscriptPayload(head.event));
+    if (!ok) return false;
+    pendingFinals.shift();
+  }
+  return true;
+}
 let startEpoch = 0;
 const OFFSCREEN_KEEP_WARM_MS = 5 * 60 * 1000;
 let offscreenTeardownTimer = null;
@@ -324,7 +363,7 @@ async function startSession({ tabId, config }) {
     reportedOverlayAccessTab = null;
     overlayBlockedTab = null;
     overlayBlockedUntil = 0;
-    pendingFinal = null;
+    pendingFinals = [];
     activeTabId = tabId;
     lastOverlayConfig = overlayConfig;
     currentState = STATE.CREATING_OFFSCREEN;
@@ -380,6 +419,7 @@ async function startSession({ tabId, config }) {
 
 async function stopSession() {
   startEpoch += 1;
+  pendingFinals = [];
   if (!(await hasOffscreenDocument())) {
     currentState = STATE.IDLE;
     activeTabId = null;
@@ -588,39 +628,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case MSG.OFFSCREEN_TRANSCRIPT:
         if (!message.tabId) return { ok: false, error: "No target tab." };
         if (overlayBlockedTab === message.tabId && Date.now() < overlayBlockedUntil) {
-          // Keep the newest FINAL during cooldown so it retries once the tab recovers.
-          if (message.event?.action === MSG.TRANSCRIPT_FINAL && message.event.text) {
-            pendingFinal = { tabId: message.tabId, event: message.event };
-          }
+          queuePendingFinal(message.tabId, message.event);
           return { ok: false, error: lastTabMessageError || "Overlay unavailable (cooldown)." };
         }
         try {
-          if (pendingFinal && pendingFinal.tabId === message.tabId) {
-            const staleFinal = pendingFinal.event;
-            pendingFinal = null;
-            if (staleFinal.lineId !== message.event.lineId) {
-              await ensureOverlayAndSend(message.tabId, {
-                type: MSG.DG_TRANSCRIPT,
-                action: staleFinal.action,
-                lineId: staleFinal.lineId,
-                isFinal: staleFinal.isFinal,
-                text: staleFinal.text,
-                tail: staleFinal.tail,
-                ts: staleFinal.ts,
-                telemetry: staleFinal.telemetry
-              });
-            }
-          }
-          await ensureOverlayAndSend(message.tabId, {
-            type: MSG.DG_TRANSCRIPT,
-            action: message.event.action,
-            lineId: message.event.lineId,
-            isFinal: message.event.isFinal,
-            text: message.event.text,
-            tail: message.event.tail,
-            ts: message.event.ts,
-            telemetry: message.event.telemetry
-          });
+          await flushPendingFinals(
+            message.tabId,
+            async (payload) => {
+              await ensureOverlayAndSend(message.tabId, payload);
+              return true;
+            },
+            message.event?.action === MSG.TRANSCRIPT_FINAL ? message.event.lineId : null
+          );
+          await ensureOverlayAndSend(message.tabId, toTranscriptPayload(message.event));
           reportedOverlayAccessTab = null;
           if (overlayBlockedTab === message.tabId) {
             overlayBlockedTab = null;
@@ -629,9 +649,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         } catch (error) {
           overlayBlockedTab = message.tabId;
           overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
-          if (message.event?.action === MSG.TRANSCRIPT_FINAL && message.event.text) {
-            pendingFinal = { tabId: message.tabId, event: message.event };
-          }
+          queuePendingFinal(message.tabId, message.event);
           if (reportedOverlayAccessTab !== message.tabId) {
             reportedOverlayAccessTab = message.tabId;
             DIAG.record("sw", "warn", `overlay delivery failed for tab ${message.tabId}: ${error.message}`);
@@ -682,19 +700,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
           config: lastOverlayConfig
         });
       }
-      if (pendingFinal && pendingFinal.tabId === tabId) {
-        const queued = pendingFinal.event;
-        pendingFinal = null;
-        await sendToTab(tabId, {
-          type: MSG.DG_TRANSCRIPT,
-          action: queued.action,
-          lineId: queued.lineId,
-          isFinal: queued.isFinal,
-          text: queued.text,
-          tail: queued.tail,
-          ts: queued.ts,
-          telemetry: queued.telemetry
-        });
+      const flushed = await flushPendingFinals(tabId, (payload) => sendToTab(tabId, payload));
+      if (!flushed) {
+        overlayBlockedTab = tabId;
+        overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
       }
     })
     .catch(() => {});
@@ -706,6 +715,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     activeTabId = null;
     overlayBlockedTab = null;
     overlayBlockedUntil = 0;
+    pendingFinals = [];
     await mirrorState();
     if (currentState !== STATE.IDLE && currentState !== STATE.ERROR) {
       await stopSession().catch(() => {});
