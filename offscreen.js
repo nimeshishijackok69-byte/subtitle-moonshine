@@ -961,14 +961,71 @@ function getStatus() {
   };
 }
 
+const MAX_CONSECUTIVE_OVERLAY_FAILS = 5;
+const AUDIO_RESUME_RETRIES = 2;
+const AUDIO_RESUME_TIMEOUT_MS = 400;
+
+function waitForAudioRunning(ctx, timeoutMs) {
+  if (ctx.state === "running") return Promise.resolve(true);
+  if (ctx.state === "closed") return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      ctx.removeEventListener?.("statechange", onChange);
+      resolve(ok);
+    };
+    const onChange = () => {
+      if (ctx.state === "running") finish(true);
+      else if (ctx.state === "closed") finish(false);
+    };
+    const timer = setTimeout(() => finish(ctx.state === "running"), timeoutMs);
+    ctx.addEventListener?.("statechange", onChange);
+  });
+}
+
+async function ensureAudioContextRunning(ctx, current) {
+  for (let attempt = 0; attempt <= AUDIO_RESUME_RETRIES; attempt += 1) {
+    if (!ctx || session !== current || intentionalStop || current.stopping || ctx.state === "closed") {
+      return false;
+    }
+    if (ctx.state === "running") return true;
+    try {
+      await ctx.resume();
+    } catch (err) {
+      console.warn(`[AudioContext] resume attempt ${attempt + 1} failed:`, err);
+    }
+    if (await waitForAudioRunning(ctx, AUDIO_RESUME_TIMEOUT_MS)) return true;
+  }
+  return ctx.state === "running";
+}
+
 async function forwardTranscript(tabId, event) {
   if (!event) return;
   DIAG.addTranscript(event);
-  await sendMsg({
+  const current = session;
+  const resp = await sendMsg({
     type: MSG.OFFSCREEN_TRANSCRIPT,
     tabId,
     event: { ...event, ts: event.ts || Date.now() }
   });
+  if (current && session === current && !intentionalStop && !current.stopping) {
+    if (resp?.ok) {
+      current.overlayFailCount = 0;
+    } else if (resp?.ok === false) {
+      current.overlayFailCount = (current.overlayFailCount || 0) + 1;
+      if (event.action === MSG.TRANSCRIPT_FINAL) {
+        DIAG.record("offscreen", "warn", `final delivery failed (${current.overlayFailCount}): ${resp.error || "unknown"}`);
+      }
+      if (current.overlayFailCount >= MAX_CONSECUTIVE_OVERLAY_FAILS) {
+        const msg = resp.error || "Subtitle overlay is unavailable in the target tab.";
+        await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
+        await reportError("OVERLAY_UNAVAILABLE", msg);
+      }
+    }
+  }
 }
 
 // ─── Session lifecycle ──────────────────────────────────────────────
@@ -1168,6 +1225,8 @@ async function startSession(tabId, config) {
           utterance: null,
           flushTask: null,
           lastFlushEnd: 0,
+          overlayFailCount: 0,
+          resuming: false,
           stopping: false
         };
         const current = session;
@@ -1178,10 +1237,20 @@ async function startSession(tabId, config) {
           if (session === current && !intentionalStop) stopSession();
         });
         audioContext.addEventListener("statechange", () => {
-          if (session === current && !intentionalStop && !current.stopping &&
+          if (session === current && !intentionalStop && !current.stopping && !current.resuming &&
               (audioContext.state === "suspended" || audioContext.state === "interrupted")) {
             DIAG.mark("audio", `context ${audioContext.state}; resuming`);
-            audioContext.resume().catch((e) => console.warn("[AudioContext] resume failed:", e));
+            current.resuming = true;
+            ensureAudioContextRunning(audioContext, current)
+              .then(async (running) => {
+                if (!running && session === current && !intentionalStop && !current.stopping) {
+                  await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
+                  await reportError("AUDIO_SUSPENDED", "Audio capture was suspended by the browser.");
+                }
+              })
+              .finally(() => {
+                if (session === current) current.resuming = false;
+              });
           }
         });
         workletNode.port.onmessage = (e) => {
@@ -1194,10 +1263,26 @@ async function startSession(tabId, config) {
           return;
         }
 
-        await setState(STATE.LISTENING);
-        if (session === current && !current.stopping && current.audioContext.state === "suspended") {
-          await current.audioContext.resume();
+        // Confirm AudioContext is actually running before reporting LISTENING.
+        if (current.audioContext.state !== "running") {
+          current.resuming = true;
+          let running = false;
+          try {
+            running = await ensureAudioContextRunning(current.audioContext, current);
+          } finally {
+            current.resuming = false;
+          }
+          if (sessionEpoch !== myEpoch || session !== current || current.stopping) {
+            return;
+          }
+          if (!running) {
+            await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
+            await reportError("AUDIO_SUSPENDED", "Audio capture was suspended by the browser.");
+            return;
+          }
         }
+
+        await setState(STATE.LISTENING);
       } catch (err) {
         if (!session) await disposeSessionResources({ displayStream, audioContext, workletNode, sourceNode, silenceNode });
         if (err?.epochAbort || sessionEpoch !== myEpoch) {
@@ -1233,6 +1318,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.target !== "offscreen") return false;
   if(msg.type===MSG.START) { startSession(msg.tabId, msg.config); sendResponse({ok:true}); return false; }
   if (msg.type === MSG.STOP) {
+    // External Stop must invalidate any queued Start waiting on startInFlight
+    // (internal stopSession() calls inside startSession must not bump this).
+    startRequestId += 1;
     stopSession()
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || "Stop failed" }));

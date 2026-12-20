@@ -49,6 +49,7 @@ let lastTabMessageError = "";
 let reportedOverlayAccessTab = null;
 let overlayBlockedTab = null;
 let overlayBlockedUntil = 0;
+let pendingFinal = null;
 let startingSession = false;
 let startEpoch = 0;
 const OFFSCREEN_KEEP_WARM_MS = 5 * 60 * 1000;
@@ -292,7 +293,7 @@ async function startSession({ tabId, config }) {
     if (startEpoch !== myStartEpoch) {
       return { ok: false, error: "Session start was cancelled." };
     }
-    if (liveStatus?.hasSession && liveStatus.state !== STATE.IDLE && liveStatus.state !== STATE.ERROR) {
+    if ((liveStatus?.hasSession || liveStatus?.starting) && liveStatus.state !== STATE.IDLE && liveStatus.state !== STATE.ERROR) {
       return {
         ok: false,
         error: "A session is already running. Click Stop, then start again."
@@ -323,6 +324,7 @@ async function startSession({ tabId, config }) {
     reportedOverlayAccessTab = null;
     overlayBlockedTab = null;
     overlayBlockedUntil = 0;
+    pendingFinal = null;
     activeTabId = tabId;
     lastOverlayConfig = overlayConfig;
     currentState = STATE.CREATING_OFFSCREEN;
@@ -586,9 +588,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case MSG.OFFSCREEN_TRANSCRIPT:
         if (!message.tabId) return { ok: false, error: "No target tab." };
         if (overlayBlockedTab === message.tabId && Date.now() < overlayBlockedUntil) {
+          // Keep the newest FINAL during cooldown so it retries once the tab recovers.
+          if (message.event?.action === MSG.TRANSCRIPT_FINAL && message.event.text) {
+            pendingFinal = { tabId: message.tabId, event: message.event };
+          }
           return { ok: false, error: lastTabMessageError || "Overlay unavailable (cooldown)." };
         }
         try {
+          if (pendingFinal && pendingFinal.tabId === message.tabId) {
+            const staleFinal = pendingFinal.event;
+            pendingFinal = null;
+            if (staleFinal.lineId !== message.event.lineId) {
+              await ensureOverlayAndSend(message.tabId, {
+                type: MSG.DG_TRANSCRIPT,
+                action: staleFinal.action,
+                lineId: staleFinal.lineId,
+                isFinal: staleFinal.isFinal,
+                text: staleFinal.text,
+                tail: staleFinal.tail,
+                ts: staleFinal.ts,
+                telemetry: staleFinal.telemetry
+              });
+            }
+          }
           await ensureOverlayAndSend(message.tabId, {
             type: MSG.DG_TRANSCRIPT,
             action: message.event.action,
@@ -607,6 +629,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         } catch (error) {
           overlayBlockedTab = message.tabId;
           overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
+          if (message.event?.action === MSG.TRANSCRIPT_FINAL && message.event.text) {
+            pendingFinal = { tabId: message.tabId, event: message.event };
+          }
           if (reportedOverlayAccessTab !== message.tabId) {
             reportedOverlayAccessTab = message.tabId;
             DIAG.record("sw", "warn", `overlay delivery failed for tab ${message.tabId}: ${error.message}`);
@@ -650,14 +675,27 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   overlayBlockedUntil = 0;
 
   injectContentScript(tabId)
-    .then(() => {
-      if (!lastOverlayConfig) {
-        return null;
+    .then(async () => {
+      if (lastOverlayConfig) {
+        await sendToTab(tabId, {
+          type: MSG.APPLY_SETTINGS,
+          config: lastOverlayConfig
+        });
       }
-      return sendToTab(tabId, {
-        type: MSG.APPLY_SETTINGS,
-        config: lastOverlayConfig
-      });
+      if (pendingFinal && pendingFinal.tabId === tabId) {
+        const queued = pendingFinal.event;
+        pendingFinal = null;
+        await sendToTab(tabId, {
+          type: MSG.DG_TRANSCRIPT,
+          action: queued.action,
+          lineId: queued.lineId,
+          isFinal: queued.isFinal,
+          text: queued.text,
+          tail: queued.tail,
+          ts: queued.ts,
+          telemetry: queued.telemetry
+        });
+      }
     })
     .catch(() => {});
 });
