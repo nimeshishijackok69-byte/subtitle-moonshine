@@ -33,8 +33,9 @@ Option | Range
 --- | ---
 Lines | 1–5
 Font size | 20–48 px
-Background opacity | 15–75%
+Background opacity | 15–75% (default 60%)
 Interim line | on/off
+Hotwords | optional comma-separated terms (2+ chars), boosted on final lines
 
 Hover the overlay to get the drag handle and close button. Subtitles are ordinary DOM text, so Yomitan and similar tools can read them. Closing the overlay is sticky until the next session starts.
 
@@ -48,9 +49,9 @@ popup → service worker → offscreen document → AudioWorklet → 16 kHz PCM
 
 - **Offscreen document** owns `getDisplayMedia` and the Web Audio graph, which an MV3 service worker can't hold.
 - **AudioWorklet** averages channels to mono, applies a 4th-order Butterworth low-pass at 7.5 kHz (skipped when the source is already ≤16 kHz), resamples by streaming linear interpolation, and posts 25 ms Int16 chunks as transferables.
-- **Silero VAD** runs on 512-sample frames fed with the preceding 64 samples of context (the v5 wrapper relies on it). Onset needs 3 frames above `0.50`; an utterance closes after 15 silence frames (480 ms) below `0.35`. Windows are anchored at 300 ms pre-roll, padded 200 ms, floored at 1.0 s and capped at 8 s.
-- **SenseVoice** runs a JS fbank frontend (80 bins, LFR 7/6, CMVN) and greedy CTC decode with `language=ja`, `text_norm` on. Output is NFKC-normalised, tags stripped, and Japanese inter-character spaces removed.
-- **Committer** re-decodes the anchored window every 500 ms while speech continues, commits only the longest common prefix minus a 4-character holdback, and rewrites one line per utterance (`GROW` / `REVISE` / `INTERIM` / `FINAL`). Every decode is serialised through one promise chain so a late tick can't overwrite a finished line.
+- **Silero VAD** runs on 512-sample frames fed with the preceding 64 samples of context (the v5 wrapper relies on it). Onset needs 3 frames above `0.25`; an utterance closes after 15 silence frames (480 ms) below `0.20`. Windows are anchored at 400 ms pre-roll, padded 350 ms, floored at 1.0 s and capped at 8 s (shrinking to 6.0 s under high RTF).
+- **SenseVoice** runs a JS fbank frontend (80 bins, LFR 7/6, CMVN) with `language=ja`, `text_norm` on. Interims use greedy CTC; final lines use hotword CTC prefix-beam search when hotwords are set. A confidence and event-tag gate filters silence, BGM, applause, laughter, and other non-speech tags. Output is NFKC-normalised, tags stripped, and Japanese inter-character spaces removed.
+- **Committer** re-decodes the anchored window every 500 ms (adapting up to 1200 ms when decode RTF climbs) while speech continues, commits only the longest common prefix minus a 4-character holdback, and rewrites one line per utterance (`GROW` / `REVISE` / `INTERIM` / `FINAL`). Every decode is serialised through one promise chain so a late tick can't overwrite a finished line.
 - **Backpressure** caps the PCM queue at 20 chunks (~0.5 s). If VAD falls behind realtime the oldest queued chunk is dropped, because stale audio cannot reduce lag by being decoded later; the dropped duration is charged into the latency telemetry so `audioLagMs` stays truthful.
 - **Service worker** relays messages, re-injects the overlay when a tab finishes navigating (persisting state and overlay settings across MV3 worker restarts), and schedules offscreen teardown via `chrome.alarms` 5 minutes after the session goes idle.
 
@@ -59,14 +60,19 @@ popup → service worker → offscreen document → AudioWorklet → 16 kHz PCM
 | File | Role |
 | --- | --- |
 | `manifest.json` | MV3 manifest, permissions, CSP, cross-origin isolation headers |
-| `constants.js` | Message types and session states |
+| `constants.js` | Shared message types, session states, defaults, and storage keys |
+| `overlay.css` | Injected subtitle overlay stylesheet |
+| `core/ring-buffer.js` | Circular Int16 PCM ring buffer (dual-export for tests) |
+| `core/transcript-text.js` | Surrogate-safe LCP, Japanese spacing normalization, usability checks |
+| `core/ctc-decoder.js` | Token parser, Aho-Corasick hotword trie, CTC beam/greedy decode, non-speech event gate |
 | `service_worker.js` | Offscreen lifecycle, tab injection, message relay |
 | `popup.html` / `popup.js` / `popup.css` | Controls, persisted settings, status, diagnostics copy |
 | `offscreen.html` / `offscreen.js` | Capture, VAD, inference, committer |
 | `diagnostics.js` | Bounded event ring, timings, and the report renderer shared by all contexts |
 | `audio-worklet.js` | Filter, resample, Int16 chunking |
 | `sensevoice-frontend.js` | fbank + LFR + CMVN |
-| `contentScript.js` | Overlay, drag/close, telemetry |
+| `contentScript.js` | Overlay, video-rect anchoring, drag/close, telemetry |
+| `test/core.test.mjs` | Zero-dependency Node unit tests (`node --test`) |
 | `models/sensevoice/` | int8 model, tokens, frontend config (LFS) |
 | `lib/` | ONNX Runtime Web 1.21, Silero VAD (LFS) |
 | `package.ps1` | Builds the store zip from a strict allowlist and validates it |

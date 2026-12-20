@@ -1,11 +1,12 @@
 import "./constants.js";
 import "./diagnostics.js";
 
-const { MSG, STATE, OVERLAY_CSS } = globalThis.LIVE_SUBS;
+const { MSG, STATE, STORAGE_KEYS } = globalThis.LIVE_SUBS;
 const DIAG = globalThis.LIVE_DIAG;
 DIAG.install();
 const OFFSCREEN_DOCUMENT = "offscreen.html";
 const OFFSCREEN_TEARDOWN_ALARM = "offscreen-teardown";
+const OVERLAY_RETRY_COOLDOWN_MS = 5000;
 
 // ─── Diagnostics state mirror ───────────────────────────────────────
 // MV3 terminates this worker after ~30 s idle, and currentState/activeTabId
@@ -13,30 +14,30 @@ const OFFSCREEN_TEARDOWN_ALARM = "offscreen-teardown";
 // tab, overlay settings, and last error alive across worker restarts.
 let workerBoots = 0;
 const bootCountReady = chrome.storage.session
-  .get("sw.boots")
+  .get(STORAGE_KEYS.SW_BOOTS)
   .then((stored) => {
-    workerBoots = Number(stored["sw.boots"] || 0) + 1;
-    return chrome.storage.session.set({ "sw.boots": workerBoots });
+    workerBoots = Number(stored[STORAGE_KEYS.SW_BOOTS] || 0) + 1;
+    return chrome.storage.session.set({ [STORAGE_KEYS.SW_BOOTS]: workerBoots });
   })
   .catch(() => {});
 
 function mirrorState() {
   return chrome.storage.session
     .set({
-      "sw.state": currentState,
-      "sw.tabId": activeTabId,
-      "sw.overlayConfig": lastOverlayConfig,
-      "sw.bootId": DIAG.bootId,
-      "sw.updatedAt": Date.now()
+      [STORAGE_KEYS.SW_STATE]: currentState,
+      [STORAGE_KEYS.SW_TAB_ID]: activeTabId,
+      [STORAGE_KEYS.SW_OVERLAY_CONFIG]: lastOverlayConfig,
+      [STORAGE_KEYS.SW_BOOT_ID]: DIAG.bootId,
+      [STORAGE_KEYS.SW_UPDATED_AT]: Date.now()
     })
     .catch(() => {});
 }
 
 function mirrorError(error) {
   if (!error) {
-    return chrome.storage.session.remove("sw.lastError").catch(() => {});
+    return chrome.storage.session.remove(STORAGE_KEYS.SW_LAST_ERROR).catch(() => {});
   }
-  return chrome.storage.session.set({ "sw.lastError": error }).catch(() => {});
+  return chrome.storage.session.set({ [STORAGE_KEYS.SW_LAST_ERROR]: error }).catch(() => {});
 }
 
 let offscreenMutex = Promise.resolve();
@@ -46,6 +47,8 @@ let currentState = STATE.IDLE;
 let lastOverlayConfig = null;
 let lastTabMessageError = "";
 let reportedOverlayAccessTab = null;
+let overlayBlockedTab = null;
+let overlayBlockedUntil = 0;
 let startingSession = false;
 let startEpoch = 0;
 const OFFSCREEN_KEEP_WARM_MS = 5 * 60 * 1000;
@@ -60,17 +63,17 @@ function withOffscreenLock(task) {
 async function hydrateState() {
   try {
     const stored = await chrome.storage.session.get([
-      "sw.state",
-      "sw.tabId",
-      "sw.overlayConfig"
+      STORAGE_KEYS.SW_STATE,
+      STORAGE_KEYS.SW_TAB_ID,
+      STORAGE_KEYS.SW_OVERLAY_CONFIG
     ]);
-    if (stored["sw.overlayConfig"] && !lastOverlayConfig) {
-      lastOverlayConfig = stored["sw.overlayConfig"];
+    if (stored[STORAGE_KEYS.SW_OVERLAY_CONFIG] && !lastOverlayConfig) {
+      lastOverlayConfig = stored[STORAGE_KEYS.SW_OVERLAY_CONFIG];
     }
     if (currentState !== STATE.IDLE) return;
 
-    const savedState = stored["sw.state"];
-    const savedTabId = stored["sw.tabId"] ?? null;
+    const savedState = stored[STORAGE_KEYS.SW_STATE];
+    const savedTabId = stored[STORAGE_KEYS.SW_TAB_ID] ?? null;
     if (savedState && savedState !== STATE.IDLE) {
       if (await hasOffscreenDocument()) {
         activeTabId = savedTabId;
@@ -226,12 +229,13 @@ function getOverlayConfig(config) {
 async function injectContentScript(tabId) {
   try {
     await Promise.all([
-      OVERLAY_CSS
-        ? chrome.scripting.insertCSS({ target: { tabId }, css: OVERLAY_CSS }).catch(() => {})
-        : Promise.resolve(),
+      chrome.scripting.insertCSS({ target: { tabId }, files: ["overlay.css"] }).catch(() => {}),
       chrome.scripting.executeScript({
         target: { tabId },
-        files: ["constants.js", "contentScript.js"]
+        files: [
+          "constants.js",
+          "contentScript.js"
+        ]
       })
     ]);
   } catch (error) {
@@ -317,6 +321,8 @@ async function startSession({ tabId, config }) {
 
     await mirrorError(null);
     reportedOverlayAccessTab = null;
+    overlayBlockedTab = null;
+    overlayBlockedUntil = 0;
     activeTabId = tabId;
     lastOverlayConfig = overlayConfig;
     currentState = STATE.CREATING_OFFSCREEN;
@@ -420,7 +426,14 @@ async function collectDiagnostics() {
   }
 
   const stored = await chrome.storage.session
-    .get(["sw.state", "sw.tabId", "sw.bootId", "sw.updatedAt", "sw.boots", "sw.lastError"])
+    .get([
+      STORAGE_KEYS.SW_STATE,
+      STORAGE_KEYS.SW_TAB_ID,
+      STORAGE_KEYS.SW_BOOT_ID,
+      STORAGE_KEYS.SW_UPDATED_AT,
+      STORAGE_KEYS.SW_BOOTS,
+      STORAGE_KEYS.SW_LAST_ERROR
+    ])
     .catch((error) => {
       DIAG.record("sw", "warn", `session storage read failed: ${error.message}`);
       return {};
@@ -453,7 +466,7 @@ async function applySettings({ tabId, config }) {
 
   // A running session owns the overlay. Before a session starts, update any
   // already-mounted overlay without forcing script injection or failing on hotword edits.
-  if (activeTabId) {
+  if (activeTabId && currentState !== STATE.IDLE && currentState !== STATE.ERROR) {
     try {
       await ensureOverlayAndSend(activeTabId, {
         type: MSG.APPLY_SETTINGS,
@@ -480,12 +493,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const run = async () => {
     await stateReady;
     switch (message.type) {
-      case MSG.ENSURE_OFFSCREEN:
-        return {
-          ok: true,
-          exists: await hasOffscreenDocument()
-        };
-
       case MSG.START_SESSION:
         return startSession(message);
 
@@ -497,6 +504,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case MSG.RESET_OVERLAY: {
         const targetTabId = activeTabId || message.tabId;
+        overlayBlockedTab = null;
+        overlayBlockedUntil = 0;
         if (targetTabId) {
           await ensureOverlayAndSend(targetTabId, { type: MSG.RESET_OVERLAY });
         }
@@ -507,8 +516,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         await getLiveOffscreenStatus();
         let lastError = null;
         if (currentState === STATE.ERROR) {
-          const stored = await chrome.storage.session.get("sw.lastError").catch(() => ({}));
-          lastError = stored["sw.lastError"] || null;
+          const stored = await chrome.storage.session.get(STORAGE_KEYS.SW_LAST_ERROR).catch(() => ({}));
+          lastError = stored[STORAGE_KEYS.SW_LAST_ERROR] || null;
         }
         return {
           ok: true,
@@ -552,9 +561,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const failure = {
           code: message.code || "UNKNOWN",
           message: message.message || "",
+          stack: message.stack || "",
           t: Date.now()
         };
-        DIAG.attachError(failure.code, failure.message);
+        DIAG.attachError(failure.code, failure.message, failure.stack);
         await mirrorError(failure);
         await mirrorState();
         await closeOffscreenDocumentIfPresent();
@@ -572,6 +582,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case MSG.OFFSCREEN_TRANSCRIPT:
         if (!message.tabId) return { ok: false, error: "No target tab." };
+        if (overlayBlockedTab === message.tabId && Date.now() < overlayBlockedUntil) {
+          return { ok: false, error: lastTabMessageError || "Overlay unavailable (cooldown)." };
+        }
         try {
           await ensureOverlayAndSend(message.tabId, {
             type: MSG.DG_TRANSCRIPT,
@@ -584,7 +597,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             telemetry: message.event.telemetry
           });
           reportedOverlayAccessTab = null;
+          if (overlayBlockedTab === message.tabId) {
+            overlayBlockedTab = null;
+            overlayBlockedUntil = 0;
+          }
         } catch (error) {
+          overlayBlockedTab = message.tabId;
+          overlayBlockedUntil = Date.now() + OVERLAY_RETRY_COOLDOWN_MS;
           if (reportedOverlayAccessTab !== message.tabId) {
             reportedOverlayAccessTab = message.tabId;
             DIAG.record("sw", "warn", `overlay delivery failed for tab ${message.tabId}: ${error.message}`);
@@ -595,16 +614,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case MSG.OFFSCREEN_CLEAR_INTERIM:
         if (message.tabId) {
-          await ensureOverlayAndSend(message.tabId, {
+          await sendToTab(message.tabId, {
             type: MSG.CLEAR_INTERIM
-          }).catch(() => {});
-        }
-        return { ok: true };
-
-      case MSG.OFFSCREEN_CLEAR_ALL:
-        if (message.tabId) {
-          await ensureOverlayAndSend(message.tabId, {
-            type: MSG.CLEAR_ALL
           });
         }
         return { ok: true };
@@ -632,6 +643,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (tabId !== activeTabId || currentState === STATE.IDLE || currentState === STATE.ERROR) {
     return;
   }
+  overlayBlockedTab = null;
+  overlayBlockedUntil = 0;
 
   injectContentScript(tabId)
     .then(() => {
@@ -650,6 +663,11 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   await stateReady;
   if (tabId === activeTabId) {
     activeTabId = null;
+    overlayBlockedTab = null;
+    overlayBlockedUntil = 0;
     await mirrorState();
+    if (currentState !== STATE.IDLE && currentState !== STATE.ERROR) {
+      await stopSession().catch(() => {});
+    }
   }
 });

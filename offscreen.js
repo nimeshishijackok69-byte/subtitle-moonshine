@@ -1,4 +1,14 @@
-const { MSG, STATE } = globalThis.LIVE_SUBS;
+const { MSG, STATE, DEFAULTS } = globalThis.LIVE_SUBS;
+const {
+  createRingBuffer,
+  clampSurrogateBoundary,
+  getLongestCommonPrefix,
+  normalizeTranscript,
+  isUsableTranscript,
+  parseTokenTable,
+  buildHotwordTrie,
+  decodeSenseVoice
+} = globalThis.LIVE_CORE;
 const DIAG = globalThis.LIVE_DIAG;
 DIAG.install();
 
@@ -51,11 +61,27 @@ let session = null;
 let intentionalStop = false;
 let offscreenState = STATE.IDLE;
 let nextSessionId = 1;
-let globalVadChain = Promise.resolve();
-let globalAsrChain = Promise.resolve();
+let globalOrtChain = Promise.resolve();
 let activePcmDrain = Promise.resolve();
 let pendingConfigHotwords;
+let lastHotwordsRaw;
+let cachedHotwordTrie = null;
 let ortEnvReady = false;
+
+function withOrtLock(task) {
+  const run = globalOrtChain.then(task, task);
+  globalOrtChain = run.then(() => {}, () => {});
+  return run;
+}
+
+function getHotwordTrie(rawHotwords) {
+  const normalized = rawHotwords == null ? "" : String(rawHotwords).trim();
+  if (!asrTextToId) return null;
+  if (normalized === lastHotwordsRaw) return cachedHotwordTrie;
+  lastHotwordsRaw = normalized;
+  cachedHotwordTrie = normalized ? buildHotwordTrie(normalized, asrTextToId, asrSpaceId) : null;
+  return cachedHotwordTrie;
+}
 
 function initOrtEnv() {
   if (ortEnvReady) return;
@@ -65,9 +91,7 @@ function initOrtEnv() {
 }
 
 function withVadLock(task) {
-  const run = globalVadChain.then(task, task);
-  globalVadChain = run.then(() => {}, () => {});
-  return run;
+  return withOrtLock(task);
 }
 
 // ─── Silero VAD (Fixed 576-sample layout with 64-sample rolling context) ───
@@ -97,9 +121,9 @@ function resetVadState() {
 }
 
 function runVad(float32Audio) {
-  if (!vadSession) return Promise.resolve(1.0);
+  if (!vadSession) return Promise.resolve(0);
   return withVadLock(async () => {
-    if (!vadSession) return 1.0;
+    if (!vadSession) return 0;
     vadInputBuffer.set(vadContext, 0);
     vadInputBuffer.set(float32Audio, VAD_CONTEXT_SAMPLES);
     if (!vadInputTensor) {
@@ -117,198 +141,15 @@ function runVad(float32Audio) {
 }
 
 // ─── SenseVoice ONNX Engine ────────────────────────────────────────
-let asrSession = null, asrFrontend = null, asrTokens = null, asrTextToId = null, asrLoaded = false;
+let asrSession = null, asrFrontend = null, asrTokenTable = null, asrTokens = null, asrTextToId = null, asrLoaded = false;
 let asrSpaceId = -1;
-let asrIsWordToken = null;
 let asrLangTensor = null;
 let asrTextNormTensor = null;
 const asrLengthBuf = new Int32Array(1);
 let asrLengthTensor = null;
-const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 const SENSEVOICE_MODEL = "models/sensevoice/model.int8.onnx";
 const SENSEVOICE_TOKENS = "models/sensevoice/tokens.txt";
 const SENSEVOICE_FRONTEND = "models/sensevoice/frontend.json";
-
-function parseTokenTable(text) {
-  const map = new Map();
-  const reverse = new Map();
-  let maxId = 0;
-  for (const line of text.split(/\r?\n/)) {
-    const idx = line.lastIndexOf(" ");
-    if (idx !== -1) {
-      const token = line.slice(0, idx);
-      const id = Number(line.slice(idx + 1));
-      if (!Number.isNaN(id)) {
-        map.set(id, token);
-        if (id > maxId) maxId = id;
-        // Preserve leading "▁" so word-initial tokens do not collide with
-        // mid-word subwords, and exclude special control tokens (<unk>/<s>/</s>/<|...|>)
-        if (id > 2 && token && !token.startsWith("<|") && !reverse.has(token)) {
-          reverse.set(token, id);
-        }
-      }
-    }
-  }
-  const wordMask = new Uint8Array(maxId + 1);
-  for (const [id, token] of map) {
-    if (id > 0 && token && !token.startsWith("<|") && WORD_CHAR_RE.test(token)) {
-      wordMask[id] = 1;
-    }
-  }
-  return { map, reverse, wordMask, spaceId: reverse.get("▁") ?? -1 };
-}
-
-function parseHotwordsInput(raw) {
-  if (!raw) return [];
-  const items = Array.isArray(raw) ? raw : String(raw).split(/[\r\n,、]+/);
-  return items.map((s) => String(s || "").trim().normalize("NFKC")).filter((s) => s.length >= 2);
-}
-
-function tokenizeHotwordVariant(chars, initialWordStart) {
-  if (!asrTextToId) return null;
-  const ids = [];
-  let i = 0;
-  let wordStart = initialWordStart;
-  while (i < chars.length) {
-    if (/\s/.test(chars[i])) {
-      wordStart = true;
-      i += 1;
-      continue;
-    }
-    let matched = false;
-    for (let len = Math.min(8, chars.length - i); len >= 1; len -= 1) {
-      const sub = chars.slice(i, i + len).join("");
-      const id = (wordStart ? asrTextToId.get("▁" + sub) : undefined) ?? asrTextToId.get(sub);
-      if (id !== undefined) {
-        ids.push(id);
-        i += len;
-        wordStart = false;
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) return null;
-  }
-  return ids.length ? ids : null;
-}
-
-function tokenizeHotword(word) {
-  return tokenizeHotwordVariant(Array.from(word), true);
-}
-
-function buildHotwordTrie(rawHotwords) {
-  const list = parseHotwordsInput(rawHotwords);
-  if (!list.length || !asrTextToId) return null;
-  let nextNodeId = 1;
-  const makeNode = (depth) => ({
-    id: depth === 0 ? 0 : nextNodeId++,
-    depth,
-    children: new Map(),
-    fail: null,
-    isEnd: false,
-    bank: 0,
-    hitBank: 0,
-    pot: 0,
-    minToEnd: Infinity
-  });
-  const root = makeNode(0);
-  let count = 0;
-
-  const insertSeq = (seq) => {
-    let node = root;
-    for (let d = 0; d < seq.length; d += 1) {
-      const id = seq[d];
-      let child = node.children.get(id);
-      if (!child) {
-        child = makeNode(d + 1);
-        node.children.set(id, child);
-      }
-      node = child;
-    }
-    node.isEnd = true;
-  };
-
-  for (const word of list) {
-    const chars = Array.from(word);
-    const seqSpaced = tokenizeHotwordVariant(chars, true);
-    const seqRaw = tokenizeHotwordVariant(chars, false);
-    if (!seqSpaced && !seqRaw) continue;
-    if (seqSpaced) insertSeq(seqSpaced);
-    if (seqRaw && (!seqSpaced || seqRaw.length !== seqSpaced.length || seqRaw.some((v, i) => v !== seqSpaced[i]))) {
-      insertSeq(seqRaw);
-    }
-    count += 1;
-  }
-  if (count === 0) return null;
-
-  // Compute min distance from each node to its nearest deeper terminal node,
-  // then assign telescoping potentials: each non-end branch carries pot in (0, 1)
-  // that reaches 1 and banks on isEnd (resetting pot to 0 so extending a prefix
-  // hotword never inverts potential or double-charges prior tokens).
-  const computeMinToEnd = (node) => {
-    let best = node.isEnd ? 0 : Infinity;
-    for (const child of node.children.values()) {
-      const childDist = 1 + computeMinToEnd(child);
-      if (childDist < best) best = childDist;
-    }
-    node.minToEnd = best;
-    return best;
-  };
-  computeMinToEnd(root);
-
-  const assignPotentials = (node, depthSinceAnchor, hasAncestorEnd) => {
-    for (const child of node.children.values()) {
-      const nextSince = depthSinceAnchor + 1;
-      if (child.isEnd) {
-        child.bank = hasAncestorEnd ? Math.min(1.0, nextSince / child.depth) : 1.0;
-        child.pot = 0;
-        assignPotentials(child, 0, true);
-      } else {
-        const denom = nextSince + child.minToEnd;
-        child.bank = 0;
-        child.pot = Number.isFinite(denom) && denom > 0 ? nextSince / denom : 0;
-        assignPotentials(child, nextSince, hasAncestorEnd);
-      }
-    }
-  };
-  assignPotentials(root, 0, false);
-
-  // Build Aho-Corasick failure links so suffix-prefix overlaps transition smoothly.
-  root.fail = root;
-  const queue = [];
-  for (const child of root.children.values()) {
-    child.fail = root;
-    child.hitBank = child.isEnd ? child.bank : 0;
-    queue.push(child);
-  }
-  for (let head = 0; head < queue.length; head += 1) {
-    const u = queue[head];
-    for (const [tokId, v] of u.children) {
-      let f = u.fail;
-      while (f !== root && !f.children.has(tokId)) {
-        f = f.fail;
-      }
-      v.fail = f.children.get(tokId) || root;
-      v.hitBank = v.isEnd ? v.bank : (v.fail.hitBank || 0);
-      queue.push(v);
-    }
-  }
-
-  return root;
-}
-
-function stepHotwordTrie(root, node, c, hwScale) {
-  if (asrSpaceId >= 0 && c === asrSpaceId && node !== root && !node.children.has(c)) {
-    return { nt: node, delta: 0 };
-  }
-  let cur = node;
-  while (cur !== root && !cur.children.has(c)) {
-    cur = cur.fail;
-  }
-  const nt = cur.children.get(c) || root;
-  const delta = (nt.hitBank + nt.pot - node.pot) * hwScale;
-  return { nt, delta };
-}
 
 async function loadAsr() {
   if (asrLoaded) return;
@@ -323,10 +164,11 @@ async function loadAsr() {
 
   asrFrontend = new SenseVoiceFrontend(await frontendResp.json());
   const parsed = parseTokenTable(await tokensResp.text());
+  asrTokenTable = parsed;
   asrTokens = parsed.map;
   asrTextToId = parsed.reverse;
-  asrIsWordToken = parsed.wordMask;
   asrSpaceId = parsed.spaceId;
+  lastHotwordsRaw = undefined;
   asrLangTensor = new ort.Tensor("int32", Int32Array.of(asrFrontend.language), [1]);
   asrTextNormTensor = new ort.Tensor("int32", Int32Array.of(asrFrontend.textNorm), [1]);
   asrLengthTensor = new ort.Tensor("int32", asrLengthBuf, [1]);
@@ -340,240 +182,6 @@ async function loadAsr() {
   DIAG.set("asr.loadMs", Math.round(performance.now() - startedAt));
   DIAG.set("asr.inputs", asrSession.inputNames.join(","));
   DIAG.mark("asr", "session created");
-}
-
-function passesConfidenceGate(tokenCount, probSum, eventTag) {
-  if (tokenCount === 0) return false;
-  const meanP = probSum / tokenCount;
-  if (meanP < 0.50) return false;
-  if (tokenCount <= 6 && meanP < 0.60) return false;
-  if ((eventTag === "<|BGM|>" || eventTag === "<|nospeech|>") && tokenCount <= 8 && meanP < 0.65) {
-    return false;
-  }
-  return true;
-}
-
-function frameTokenProb(data, base, vocab, bestScore) {
-  if (!Number.isFinite(bestScore)) return 0;
-  let sum = 0;
-  const cutoff = bestScore - 15;
-  for (let id = 0; id < vocab; id += 1) {
-    const s = data[base + id];
-    if (s > cutoff) sum += Math.exp(s - bestScore);
-  }
-  return sum > 0 ? 1 / sum : 0;
-}
-
-function hotwordBeamIds(data, startFrame, frames, vocab, trieRoot, beamWidth = 8, topK = 8, hwScale = 2.5) {
-  const NEG_INF = -1e30;
-  const VOCAB_STRIDE = Math.max(65536, vocab + 1);
-  const logAdd = (a, b) => (a <= NEG_INF ? b : b <= NEG_INF ? a : (a > b ? a + Math.log1p(Math.exp(b - a)) : b + Math.log1p(Math.exp(a - b))));
-  const topIdx = new Int32Array(topK);
-  const topRaw = new Float32Array(topK);
-  const topVal = new Float32Array(topK);
-  const edgeCache = new Map();
-  let nextPrefixId = 1;
-  const getPrefixId = (parentPrefixId, c) => {
-    const k = parentPrefixId * VOCAB_STRIDE + c;
-    let pid = edgeCache.get(k);
-    if (pid === undefined) {
-      pid = nextPrefixId++;
-      edgeCache.set(k, pid);
-    }
-    return pid;
-  };
-
-  let beams = [{
-    prefixId: 0, parent: null, token: -1,
-    pb: 0, pnb: NEG_INF, total: 0,
-    trie: trieRoot, lp: 0, bestExt: 0
-  }];
-
-  for (let t = startFrame; t < frames; t += 1) {
-    const base = t * vocab;
-    let maxL = -Infinity;
-    for (let v = 0; v < vocab; v += 1) {
-      const s = data[base + v];
-      if (s > maxL) maxL = s;
-    }
-    if (!Number.isFinite(maxL)) continue;
-
-    const cut = maxL - 15;
-    const rawBlank = data[base];
-    let sumExp = rawBlank > cut ? Math.exp(rawBlank - maxL) : 0;
-    topIdx.fill(-1);
-    topRaw.fill(-Infinity);
-    for (let v = 1; v < vocab; v += 1) {
-      const s = data[base + v];
-      if (s > cut) sumExp += Math.exp(s - maxL);
-      if (!Number.isFinite(s) || s <= topRaw[topK - 1]) continue;
-      let pos = topK - 1;
-      while (pos > 0 && topRaw[pos - 1] < s) {
-        topRaw[pos] = topRaw[pos - 1];
-        topIdx[pos] = topIdx[pos - 1];
-        pos -= 1;
-      }
-      topRaw[pos] = s;
-      topIdx[pos] = v;
-    }
-    if (!(sumExp > 0) || !Number.isFinite(sumExp)) continue;
-    const lse = maxL + Math.log(sumExp);
-    const blankLp = Number.isFinite(rawBlank) ? rawBlank - lse : NEG_INF;
-    for (let i = 0; i < topK; i += 1) {
-      topVal[i] = topIdx[i] >= 0 ? topRaw[i] - lse : -Infinity;
-    }
-
-    const next = new Map();
-    const ensure = (prefixId, parent, token, trie, lp, extScore) => {
-      let b = next.get(prefixId);
-      if (!b) {
-        b = { prefixId, parent, token, pb: NEG_INF, pnb: NEG_INF, total: NEG_INF, trie, lp, bestExt: extScore };
-        next.set(prefixId, b);
-      } else if (extScore > b.bestExt) {
-        b.bestExt = extScore;
-        b.parent = parent;
-        b.trie = trie;
-        b.lp = lp;
-      }
-      return b;
-    };
-
-    for (let bi = 0; bi < beams.length; bi += 1) {
-      const beam = beams[bi];
-      const same = ensure(beam.prefixId, beam.parent, beam.token, beam.trie, beam.lp, beam.total);
-      same.pb = logAdd(same.pb, beam.total + blankLp);
-
-      for (let i = 0; i < topK; i += 1) {
-        const c = topIdx[i];
-        if (c < 0) continue;
-        if (c === beam.token) {
-          same.pnb = logAdd(same.pnb, beam.pnb + topVal[i]);
-          if (beam.pnb > NEG_INF && topVal[i] > same.lp) {
-            same.lp = topVal[i];
-          }
-          // CTC allows repeating `c` after a blank frame (`[c, blank, c]`).
-          if (beam.pb > NEG_INF) {
-            const { nt, delta } = stepHotwordTrie(trieRoot, beam.trie, c, hwScale);
-            const npid = getPrefixId(beam.prefixId, c);
-            const score = beam.pb + topVal[i] + delta;
-            const nb = ensure(npid, beam, c, nt, topVal[i], score);
-            nb.pnb = logAdd(nb.pnb, score);
-          }
-        } else {
-          const { nt, delta } = stepHotwordTrie(trieRoot, beam.trie, c, hwScale);
-          const npid = getPrefixId(beam.prefixId, c);
-          const score = beam.total + topVal[i] + delta;
-          const nb = ensure(npid, beam, c, nt, topVal[i], score);
-          nb.pnb = logAdd(nb.pnb, score);
-        }
-      }
-    }
-
-    const candidates = [];
-    for (const b of next.values()) {
-      b.total = logAdd(b.pb, b.pnb);
-      candidates.push(b);
-    }
-    candidates.sort((a, b) => b.total - a.total);
-    if (candidates.length > beamWidth) candidates.length = beamWidth;
-    beams = candidates;
-  }
-
-  const best = beams[0];
-  const out = [];
-  for (let cur = best; cur && cur.token !== -1; cur = cur.parent) {
-    out.push({ id: cur.token, p: Math.exp(cur.lp) });
-  }
-  return out.reverse();
-}
-
-function decodeSenseVoice(logits, options = {}) {
-  if (!logits || !asrTokens) return "";
-  const dims = logits.dims;
-  const frames = dims[dims.length - 2];
-  const vocab = dims[dims.length - 1];
-  const data = logits.data;
-  const prefixFrames = Math.max(0, options.prefixFrames || 0);
-  const skipFrames = Math.max(0, options.skipFrames || 0);
-  const startFrame = prefixFrames + skipFrames;
-
-  let eventTag = "";
-  if (frames > 2) {
-    const base2 = 2 * vocab;
-    let best2 = 0;
-    let bestS2 = -Infinity;
-    for (let id = 0; id < vocab; id += 1) {
-      const s = data[base2 + id];
-      if (s > bestS2) { bestS2 = s; best2 = id; }
-    }
-    eventTag = asrTokens.get(best2) || "";
-  }
-
-  let text = "";
-  let tokenCount = 0;
-  let probSum = 0;
-
-  const countsForGate = (id, tok) => (
-    asrIsWordToken && id < asrIsWordToken.length
-      ? asrIsWordToken[id] === 1
-      : (!tok.startsWith("<|") && WORD_CHAR_RE.test(tok))
-  );
-
-  if (options.hotwordTrie) {
-    const items = hotwordBeamIds(data, startFrame, frames, vocab, options.hotwordTrie);
-    for (const item of items) {
-      const tok = asrTokens.get(item.id) || "";
-      if (tok.startsWith("<|")) continue;
-      text += tok;
-      if (countsForGate(item.id, tok)) {
-        probSum += item.p;
-        tokenCount += 1;
-      }
-    }
-  } else {
-    // Seed CTC duplicate suppression from the last context frame before emitFrom
-    // so tokens held across a split boundary are not emitted twice.
-    let previous = -1;
-    if (startFrame > prefixFrames && startFrame <= frames) {
-      const prevBase = (startFrame - 1) * vocab;
-      let prevBest = 0;
-      let prevBestScore = -Infinity;
-      for (let id = 0; id < vocab; id += 1) {
-        const score = data[prevBase + id];
-        if (score > prevBestScore) { prevBestScore = score; prevBest = id; }
-      }
-      previous = prevBest;
-    }
-
-    for (let frame = startFrame; frame < frames; frame += 1) {
-      const base = frame * vocab;
-      let best = 0;
-      let bestScore = -Infinity;
-      for (let id = 0; id < vocab; id += 1) {
-        const score = data[base + id];
-        if (score > bestScore) { bestScore = score; best = id; }
-      }
-      if (best !== 0 && best !== previous) {
-        const tok = asrTokens.get(best) || "";
-        if (!tok.startsWith("<|")) {
-          if (countsForGate(best, tok)) {
-            probSum += frameTokenProb(data, base, vocab, bestScore);
-            tokenCount += 1;
-          }
-          text += tok;
-        }
-      }
-      previous = best;
-    }
-  }
-
-  const cleaned = text.replace(/▁/g, " ").replace(/<\|[^|]*\|>/g, "").trim();
-  if (!cleaned) return "";
-  if (!passesConfidenceGate(tokenCount, probSum, eventTag)) {
-    DIAG.bump("asr.gated");
-    return "";
-  }
-  return cleaned;
 }
 
 async function runAsr(pcm, options = {}) {
@@ -640,67 +248,17 @@ async function runAsr(pcm, options = {}) {
   const skipFrames = options.emitOffsetSamples > 0
     ? Math.round(options.emitOffsetSamples / LFR_FRAME_SAMPLES)
     : 0;
-  return decodeSenseVoice(result.logits, {
+  const decoded = decodeSenseVoice(result.logits, asrTokenTable || asrTokens, {
     prefixFrames,
     skipFrames,
-    hotwordTrie: options.hotwordTrie || null
+    hotwordTrie: options.hotwordTrie || null,
+    withMeta: true
   });
-}
-
-function createRingBuffer(capacity) {
-  return {
-    data: new Int16Array(capacity),
-    head: 0,
-    size: 0,
-    total: 0,
-    append(chunk) {
-      if (!chunk?.length) return;
-      const cap = this.data.length;
-      if (chunk.length >= cap) {
-        this.data.set(chunk.subarray(chunk.length - cap));
-        this.head = 0;
-        this.size = cap;
-        this.total += chunk.length;
-        return;
-      }
-      const first = Math.min(chunk.length, cap - this.head);
-      this.data.set(chunk.subarray(0, first), this.head);
-      if (first < chunk.length) {
-        this.data.set(chunk.subarray(first), 0);
-      }
-      this.head = (this.head + chunk.length) % cap;
-      this.size = Math.min(cap, this.size + chunk.length);
-      this.total += chunk.length;
-    },
-    read(startAbs, endAbs, outBuf) {
-      const cap = this.data.length;
-      const oldest = this.total - this.size;
-      const start = Math.max(oldest, startAbs);
-      const end = Math.min(this.total, endAbs);
-      if (end <= start) return null;
-      const len = end - start;
-      const startOffset = (this.head - (this.total - start) + cap) % cap;
-      if (outBuf) {
-        const dst = outBuf.length >= len ? outBuf : new Int16Array(len);
-        if (startOffset + len <= cap) {
-          dst.set(this.data.subarray(startOffset, startOffset + len), 0);
-        } else {
-          const first = cap - startOffset;
-          dst.set(this.data.subarray(startOffset), 0);
-          dst.set(this.data.subarray(0, len - first), first);
-        }
-        return dst.subarray(0, len);
-      }
-      if (startOffset + len <= cap) {
-        return this.data.slice(startOffset, startOffset + len);
-      }
-      const out = new Int16Array(len);
-      const first = cap - startOffset;
-      out.set(this.data.subarray(startOffset));
-      out.set(this.data.subarray(0, len - first), first);
-      return out;
-    }
-  };
+  if (decoded.gated) {
+    DIAG.bump("asr.gated");
+  }
+  if (options.withMeta) return decoded;
+  return decoded.text;
 }
 
 function createSegmenter() {
@@ -715,60 +273,11 @@ function createSegmenter() {
   };
 }
 
-function clampSurrogateBoundary(str, idx) {
-  if (idx <= 0 || idx >= str.length) return idx;
-  const code = str.charCodeAt(idx);
-  const prev = str.charCodeAt(idx - 1);
-  if (code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) {
-    return idx - 1;
-  }
-  return idx;
-}
-
-function getLongestCommonPrefix(a, b) {
-  if (!a || !b) return 0;
-  const maxLen = Math.min(a.length, b.length);
-  let i = 0;
-  while (i < maxLen && a[i] === b[i]) i++;
-  return clampSurrogateBoundary(a, i);
-}
-
-// Lookbehind rather than a capture group: a consuming pattern only matches
-// every *other* gap in a run like `そう だ ね`, because the character after the
-// first gap is eaten as group 2 and can no longer serve as the next lookbehind
-// anchor. Zero-width assertions keep every gap independently matchable.
-// U+30FC (ー), U+30FB (・), U+301C/FF5E (〜/～) are Script=Common, not Katakana,
-// so listing them keeps words like `コーヒー を` or `ナルト ・ サスケ` free of spaces.
-const JP_CHAR = "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\u30FC\\u30FB\\u301C\\uFF5E]";
-const JP_SPACE_RE = new RegExp(`(?<=${JP_CHAR})\\s+(?=${JP_CHAR})`, "gu");
-// Only collapse the gap after Japanese punctuation when Japanese follows, so
-// mixed text like `え？ What` keeps its space.
-const JP_AFTER_PUNCT_RE = new RegExp(`([、。！？!?])\\s+(?=${JP_CHAR})`, "gu");
-
-function normalizeTranscript(text) {
-  let value = String(text || "").normalize("NFKC").trim();
-  value = value.replace(/<\|[^|]*\|>/g, "");
-  value = value.replace(/\s+/g, " ");
-  value = value.replace(JP_SPACE_RE, "");
-  value = value.replace(/\s+([、。！？!?])/g, "$1");
-  value = value.replace(JP_AFTER_PUNCT_RE, "$1");
-  return value.trim();
-}
-
-function isUsableTranscript(text) {
-  if (!text) return false;
-  if (!/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}0-9A-Za-z]/u.test(text)) return false;
-  if (/(.)\1{6,}/u.test(text)) return false;
-  return true;
-}
-
 // ─── Anchored Committer Pipeline ───────────────────────────────────
 // Every ASR call is serialized through one module-global promise chain so even
 // across rapid Stop -> Start transitions two ORT runs never overlap on `asrSession`.
 function withAsrLock(task) {
-  const run = globalAsrChain.then(task, task);
-  globalAsrChain = run.then(() => {}, () => {});
-  return run;
+  return withOrtLock(task);
 }
 
 // One telemetry shape for every emission. `audioSamples` is the absolute ring
@@ -1071,16 +580,18 @@ function decodeWindowPlan(current, plan, isCancelled) {
     }
 
     const tAsrStart = performance.now();
-    const raw = await runAsr(pcm, {
+    const resMeta = await runAsr(pcm, {
       emitOffsetSamples: plan.emitOffsetSamples,
       hotwordTrie: current.hotwordTrie || null,
       cacheKey: plan.cacheKey,
-      session: current
+      session: current,
+      withMeta: true
     });
     const asrDurationMs = Math.round((performance.now() - tAsrStart) * 10) / 10;
     return {
       empty: false,
-      text: normalizeTranscript(raw),
+      text: normalizeTranscript(resMeta?.text),
+      gated: Boolean(resMeta?.gated),
       end: plan.end,
       telemetryEnd: plan.telemetryEnd,
       captureEpoch,
@@ -1143,7 +654,9 @@ function flushClosedUtterance(current, u, endAbs, options = {}) {
         return;
       }
 
-      const finalText = isUsableTranscript(decoded.text) ? decoded.text : u.committed;
+      const finalText = decoded.gated
+        ? ""
+        : (isUsableTranscript(decoded.text) ? decoded.text : u.committed);
       await forwardTranscript(current.tabId, {
         action: MSG.TRANSCRIPT_FINAL,
         lineId: u.lineId,
@@ -1311,7 +824,7 @@ function handleVadFrame(current, probability, rms, frameStart, frameEnd) {
 // audio at the default 25 ms chunks) the OLDEST queued chunk is dropped:
 // stale audio can never reduce lag by being decoded later, and keeping the
 // fresh tail preserves the most recent speech for the next decode.
-const PCM_MAX_QUEUE_CHUNKS = 20;
+const PCM_MAX_QUEUE_CHUNKS = 48;
 
 function enqueuePcm(current, arrayBuffer) {
   if (session !== current || intentionalStop || current.stopping) return;
@@ -1334,7 +847,7 @@ function enqueuePcm(current, arrayBuffer) {
     drain.then(async (fatalError) => {
       if (fatalError && session === current && !intentionalStop && !current.stopping) {
         await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
-        await reportError("AUDIO_PROCESS_ERROR", fatalError?.message || "Audio processing failed");
+        await reportError("AUDIO_PROCESS_ERROR", fatalError?.message || "Audio processing failed", fatalError?.stack);
       }
     });
   }
@@ -1427,9 +940,9 @@ function setState(state) {
   DIAG.mark("offscreen", `state -> ${state}`);
   return sendMsg({type:MSG.OFFSCREEN_STATE, state});
 }
-function reportError(code,message) {
-  DIAG.attachError(code, message);
-  return sendMsg({type:MSG.OFFSCREEN_ERROR, code, message});
+function reportError(code, message, stack = "") {
+  DIAG.attachError(code, message, stack);
+  return sendMsg({ type: MSG.OFFSCREEN_ERROR, code, message, stack });
 }
 
 function getStatus() {
@@ -1589,7 +1102,10 @@ async function startSession(tabId, config) {
 
         const [audioTrack] = displayStream.getAudioTracks();
         const [videoTrack] = displayStream.getVideoTracks();
-        if (/live subtitle audio worker|chrome-extension/i.test(`${videoTrack?.label} ${audioTrack?.label}`)) {
+        const extId = chrome.runtime?.id || "";
+        const trackLabels = `${videoTrack?.label} ${audioTrack?.label}`;
+        if ((extId && trackLabels.includes(`chrome-extension://${extId}`)) ||
+            (videoTrack?.label === "Live subtitle audio worker" && /chrome-extension/i.test(trackLabels))) {
           displayStream.getTracks().forEach((t) => t.stop());
           await reportError("WRONG_CAPTURE_SOURCE", "Choose the tab you want subtitled");
           return;
@@ -1620,7 +1136,7 @@ async function startSession(tabId, config) {
         sourceNode.connect(workletNode); workletNode.connect(silenceNode);
         silenceNode.connect(audioContext.destination);
 
-        const chunkSamples = Math.max(160, Math.round(TARGET_SAMPLE_RATE * (config.chunkMs || 25) / 1000));
+        const chunkSamples = Math.max(160, Math.round(TARGET_SAMPLE_RATE * (config.chunkMs || DEFAULTS.chunkMs) / 1000));
         const activeHotwords = pendingConfigHotwords !== undefined ? pendingConfigHotwords : config?.hotwords;
         session = {
           id: nextSessionId++,
@@ -1643,7 +1159,7 @@ async function startSession(tabId, config) {
           effectiveDecodeStepMs: DECODE_STEP_MS,
           effectiveSplitTriggerSamples: SPLIT_TRIGGER_SAMPLES,
           effectiveMaxUtteranceSamples: MAX_UTTERANCE_SAMPLES,
-          hotwordTrie: buildHotwordTrie(activeHotwords),
+          hotwordTrie: getHotwordTrie(activeHotwords),
           utterance: null,
           flushTask: null,
           lastFlushEnd: 0,
@@ -1668,7 +1184,7 @@ async function startSession(tabId, config) {
           enqueuePcm(current, e.data.buffer);
         };
 
-        if (trackEnded || audioTrack.readyState === "ended") {
+        if (trackEnded || audioTrack.readyState === "ended" || sessionEpoch !== myEpoch || session !== current || current.stopping) {
           await stopSession();
           return;
         }
@@ -1683,9 +1199,9 @@ async function startSession(tabId, config) {
           return;
         }
         await stopSession({ finalState: STATE.ERROR, silentFinalState: true });
-        if (err?.name === "NotAllowedError") { await reportError("CAPTURE_DENIED", "Permission denied"); return; }
-        if (err?.name === "NotFoundError") { await reportError("NO_AUDIO_TRACK", "No shared audio"); return; }
-        await reportError("START_FAILED", err?.message || "Unable to start");
+        if (err?.name === "NotAllowedError") { await reportError("CAPTURE_DENIED", "Permission denied", err?.stack); return; }
+        if (err?.name === "NotFoundError") { await reportError("NO_AUDIO_TRACK", "No shared audio", err?.stack); return; }
+        await reportError("START_FAILED", err?.message || "Unable to start", err?.stack);
       }
     })();
 
@@ -1710,15 +1226,20 @@ function boundedWait(promise) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if(msg?.target !== "offscreen") return false;
   if(msg.type===MSG.START) { startSession(msg.tabId, msg.config); sendResponse({ok:true}); return false; }
-  if(msg.type===MSG.STOP) { stopSession(); sendResponse({ok:true}); return false; }
-  if(msg.type===MSG.APPLY_SETTINGS) {
+  if (msg.type === MSG.STOP) {
+    stopSession()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "Stop failed" }));
+    return true;
+  }
+  if (msg.type === MSG.APPLY_SETTINGS) {
     if (msg.config && "hotwords" in msg.config) {
       pendingConfigHotwords = msg.config.hotwords;
       if (session) {
-        session.hotwordTrie = buildHotwordTrie(msg.config.hotwords);
+        session.hotwordTrie = getHotwordTrie(msg.config.hotwords);
       }
     }
-    sendResponse({ok:true});
+    sendResponse({ ok: true });
     return false;
   }
   if(msg.type===MSG.GET_STATUS) { sendResponse(getStatus()); return false; }

@@ -36,20 +36,20 @@
         </label>
 
         <label class="checkbox-field">
-          <input id="showInterim" type="checkbox">
+          <input id="showInterim" type="checkbox" checked>
           <span>Show interim line</span>
         </label>
 
         <label class="field">
           <span>Hotwords (optional names/terms)</span>
           <input id="hotwords" type="text" placeholder="ルーディ, ゼニス, パウロ">
-          <span class="hint">Comma-separated names or terms, boosted on final lines.</span>
+          <span id="hotwordsHint" class="hint">Comma-separated names or terms (2+ chars), boosted on final lines.</span>
         </label>
       </section>
 
       <section class="section actions">
         <button id="start" type="button" class="primary">Start</button>
-        <button id="stop" type="button" class="danger">Stop</button>
+        <button id="stop" type="button" class="danger" disabled>Stop</button>
       </section>
 
       <section class="section diagnostics">
@@ -58,7 +58,10 @@
           <button id="copyDiagnostics" type="button" class="secondary">Copy diagnostics</button>
         </div>
         <p class="hint">
-          Version, state, timings and the last errors. No audio, no tab titles, no URLs.
+          Hover the subtitles to move or hide; double-click Move to re-center on the video.
+        </p>
+        <p class="hint">
+          Report includes version, state, timings, errors, and last 3 lines. No audio, no tab titles, no URLs.
         </p>
       </section>
     </main>

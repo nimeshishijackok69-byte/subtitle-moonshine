@@ -1,15 +1,15 @@
-const { MSG, STATE } = globalThis.LIVE_SUBS;
+const { MSG, STATE, DEFAULTS: SHARED_DEFAULTS, STORAGE_KEYS, SESSION_DIAGNOSTIC_KEYS } = globalThis.LIVE_SUBS;
 const DIAG = globalThis.LIVE_DIAG;
 // The popup's own console dies with the popup, and a clipboard or status error
 // showing up here is often the only trace of what the user actually clicked.
 DIAG.install();
 
 const DEFAULTS = {
-  "overlay.lines": 3,
-  "overlay.fontSize": 32,
-  "overlay.opacity": 0.45,
-  "overlay.showInterim": true,
-  "overlay.hotwords": ""
+  [STORAGE_KEYS.OVERLAY_LINES]: SHARED_DEFAULTS.lines,
+  [STORAGE_KEYS.OVERLAY_FONT_SIZE]: SHARED_DEFAULTS.fontSize,
+  [STORAGE_KEYS.OVERLAY_OPACITY]: SHARED_DEFAULTS.opacity,
+  [STORAGE_KEYS.OVERLAY_SHOW_INTERIM]: SHARED_DEFAULTS.showInterim,
+  [STORAGE_KEYS.OVERLAY_HOTWORDS]: SHARED_DEFAULTS.hotwords
 };
 
 const STATUS_LABELS = {
@@ -43,6 +43,7 @@ const els = {
   opacityValue: document.getElementById("opacityValue"),
   showInterim: document.getElementById("showInterim"),
   hotwords: document.getElementById("hotwords"),
+  hotwordsHint: document.getElementById("hotwordsHint"),
   start: document.getElementById("start"),
   stop: document.getElementById("stop"),
   resetOverlay: document.getElementById("resetOverlay"),
@@ -72,8 +73,24 @@ function getOverlayConfig() {
     opacity: Number(els.opacity.value),
     showInterim: els.showInterim.checked,
     hotwords: (els.hotwords?.value || "").trim(),
-    chunkMs: 25
+    chunkMs: SHARED_DEFAULTS.chunkMs
   };
+}
+
+function validateHotwordsInput() {
+  if (!els.hotwords) return;
+  const raw = els.hotwords.value || "";
+  const dropped = raw
+    .split(/[\r\n,、]+/)
+    .map((s) => s.trim().normalize("NFKC"))
+    .filter((s) => s.length === 1);
+  const invalid = dropped.length > 0;
+  els.hotwords.classList.toggle("invalid", invalid);
+  if (els.hotwordsHint) {
+    els.hotwordsHint.textContent = invalid
+      ? `Ignored 1-char term${dropped.length > 1 ? "s" : ""}: ${dropped.join(", ")} (use 2+ chars).`
+      : "Comma-separated names or terms (2+ chars), boosted on final lines.";
+  }
 }
 
 function getSessionConfig() {
@@ -125,7 +142,7 @@ function reportPopupError(error) {
   setStatus(STATE.ERROR, msg);
 }
 
-async function getActiveTabId() {
+async function getActiveTab() {
   const [tab] = await chrome.tabs.query({
     active: true,
     currentWindow: true
@@ -135,7 +152,15 @@ async function getActiveTabId() {
     throw new Error("No active tab found.");
   }
 
-  return tab.id;
+  return tab;
+}
+
+async function getActiveTabId() {
+  return (await getActiveTab()).id;
+}
+
+function isRestrictedUrl(url) {
+  return !url || /^(chrome|brave|edge|about|devtools|chrome-extension|view-source):/i.test(url);
 }
 
 async function persistOverlaySettings() {
@@ -244,14 +269,7 @@ async function stopSession() {
 // The service worker mirrors these before the offscreen document is torn down.
 // The popup reads them directly instead of asking the worker, so a worker that
 // is asleep, restarted, or broken cannot blank out the post-mortem.
-const SESSION_DIAGNOSTIC_KEYS = [
-  "sw.state",
-  "sw.tabId",
-  "sw.bootId",
-  "sw.updatedAt",
-  "sw.boots",
-  "sw.lastError"
-];
+const CHANNEL_PROBE_TIMEOUT_MS = 1500;
 
 // Chrome reports 0.0.0 for the build in the user agent since UA reduction. The
 // real build is only in the client hints, and the exact build decides which
@@ -310,8 +328,17 @@ async function probeWebGpu() {
 async function probeChannel(name, run) {
   const startedAt = performance.now();
   const elapsed = () => Math.max(1, Math.round(performance.now() - startedAt));
+  let timer = null;
   try {
-    const data = await run();
+    const data = await Promise.race([
+      Promise.resolve().then(run),
+      new Promise((_, reject) => {
+        timer = window.setTimeout(
+          () => reject(new Error(`timeout after ${CHANNEL_PROBE_TIMEOUT_MS}ms`)),
+          CHANNEL_PROBE_TIMEOUT_MS
+        );
+      })
+    ]);
     // sendMessage resolves undefined when nothing answered: no exception, so it
     // has to be named explicitly or it reads like an empty success.
     if (data === undefined) {
@@ -330,6 +357,8 @@ async function probeChannel(name, run) {
     const ms = elapsed();
     DIAG.record("popup", "error", `${name}: ${error.message} (${ms}ms)`);
     return { name, ok: false, ms, error: error.message, data: null };
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
   }
 }
 
@@ -519,31 +548,38 @@ async function load() {
     ...(await storageGet(Object.keys(DEFAULTS)))
   };
   if (!userEditedSettings) {
-    els.lines.value = values["overlay.lines"];
-    els.fontSize.value = values["overlay.fontSize"];
-    els.opacity.value = values["overlay.opacity"];
-    els.showInterim.checked = Boolean(values["overlay.showInterim"]);
-    if (els.hotwords) els.hotwords.value = values["overlay.hotwords"] || "";
+    els.lines.value = values[STORAGE_KEYS.OVERLAY_LINES];
+    els.fontSize.value = values[STORAGE_KEYS.OVERLAY_FONT_SIZE];
+    els.opacity.value = values[STORAGE_KEYS.OVERLAY_OPACITY];
+    els.showInterim.checked = Boolean(values[STORAGE_KEYS.OVERLAY_SHOW_INTERIM]);
+    if (els.hotwords) els.hotwords.value = values[STORAGE_KEYS.OVERLAY_HOTWORDS] || "";
     updateValueLabels();
+    validateHotwordsInput();
   }
   if (!userInitiatedStart) {
     setStatus(STATE.IDLE);
   }
 
-  const status = await chrome.runtime.sendMessage({ type: MSG.GET_STATUS });
+  const [status, activeTab] = await Promise.all([
+    chrome.runtime.sendMessage({ type: MSG.GET_STATUS }),
+    getActiveTab().catch(() => null)
+  ]);
   if (userInitiatedStart) return;
   if (status?.ok) {
     const state = status.state || STATE.IDLE;
     if (state === STATE.ERROR) {
       let lastError = status.lastError || null;
       if (!lastError) {
-        const stored = await chrome.storage.session.get("sw.lastError").catch(() => ({}));
-        lastError = stored["sw.lastError"] || null;
+        const stored = await chrome.storage.session.get(STORAGE_KEYS.SW_LAST_ERROR).catch(() => ({}));
+        lastError = stored[STORAGE_KEYS.SW_LAST_ERROR] || null;
       }
       const detail = lastError
         ? (lastError.code ? `[${lastError.code}] ${lastError.message}` : lastError.message)
         : "";
       setStatus(STATE.ERROR, detail);
+    } else if (state === STATE.IDLE && activeTab && isRestrictedUrl(activeTab.url)) {
+      setStatus(STATE.IDLE, "Open a video tab to start");
+      els.start.disabled = true;
     } else {
       setStatus(state);
     }
@@ -560,6 +596,7 @@ for (const input of [els.lines, els.fontSize, els.opacity, els.showInterim]) {
 if (els.hotwords) {
   els.hotwords.addEventListener("input", () => {
     userEditedSettings = true;
+    validateHotwordsInput();
     scheduleOverlaySettingsSave();
     window.clearTimeout(hotwordsApplyTimer);
     hotwordsApplyTimer = window.setTimeout(() => {

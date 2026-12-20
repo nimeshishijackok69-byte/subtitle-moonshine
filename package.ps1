@@ -9,7 +9,8 @@ $version = (Get-Content "$repo\manifest.json" -Raw | ConvertFrom-Json).version
 $zipPath = Join-Path (Split-Path $repo -Parent) "subtitle-moonshine-$version.zip"
 
 $files = @(
-  "manifest.json", "constants.js", "service_worker.js", "offscreen.js", "offscreen.html",
+  "manifest.json", "constants.js", "overlay.css", "service_worker.js", "offscreen.js", "offscreen.html",
+  "core\ring-buffer.js", "core\transcript-text.js", "core\ctc-decoder.js",
   "contentScript.js", "popup.js", "popup.html", "popup.css", "audio-worklet.js",
   "diagnostics.js", "sensevoice-frontend.js", "README.md",
   "lib\ort.min.js", "lib\ort-wasm-simd-threaded.mjs", "lib\ort-wasm-simd-threaded.wasm",
@@ -81,7 +82,7 @@ foreach ($js in @("service_worker.js", "offscreen.js", "popup.js")) {
   foreach ($m in [regex]::Matches($text, 'import\s+"([^"]+)"')) { $scriptRefs += $m.Groups[1].Value }
   foreach ($m in [regex]::Matches($text, 'getURL\(\s*"([^"]+)"')) { $scriptRefs += $m.Groups[1].Value }
   foreach ($m in [regex]::Matches($text, 'SENSEVOICE_(?:MODEL|TOKENS|FRONTEND)\s*=\s*"([^"]+)"')) { $scriptRefs += $m.Groups[1].Value }
-  foreach ($m in [regex]::Matches($text, 'files:\s*\[([^\]]+)\]')) {
+  foreach ($m in [regex]::Matches($text, 'files:\s*\[([^\]]+)\]', 'Singleline')) {
     foreach ($f in [regex]::Matches($m.Groups[1].Value, '"([^"]+)"')) { $scriptRefs += $f.Groups[1].Value }
   }
 }

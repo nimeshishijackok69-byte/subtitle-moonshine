@@ -9,20 +9,8 @@ import * as ort from "onnxruntime-node";
 const require = createRequire(import.meta.url);
 export const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const SenseVoiceFrontend = require(path.join(repoRoot, "sensevoice-frontend.js"));
-
-const NEG_INF = -1e30;
-const BLANK = 0;
-
-export function parseTokens(text) {
-  const map = new Map();
-  for (const line of text.split(/\r?\n/)) {
-    if (!line) continue;
-    const m = line.match(/^(.*)\s(\d+)\s*$/);
-    if (!m) continue;
-    map.set(Number(m[2]), m[1]);
-  }
-  return map;
-}
+const { parseTokenTable, decodeSenseVoice } = require(path.join(repoRoot, "core/ctc-decoder.js"));
+const { normalizeTranscript } = require(path.join(repoRoot, "core/transcript-text.js"));
 
 export function loadPcm(file) {
   const buf = readFileSync(file);
@@ -35,10 +23,13 @@ function tokensToText(ids, tokens) {
   return out.replace(/▁/g, " ").replace(/<\|[^|]*\|>/g, "").trim();
 }
 
-function greedyIds(logits, T, V) {
+const NEG_INF = -1e30;
+const BLANK = 0;
+
+function greedyIds(logits, T, V, startFrame = 0) {
   const ids = [];
   let previous = -1;
-  for (let t = 0; t < T; t++) {
+  for (let t = startFrame; t < T; t++) {
     const base = t * V;
     let best = 0;
     let bestScore = -Infinity;
@@ -85,9 +76,9 @@ function logAdd(a, b) {
 
 // CTC prefix beam search (log domain). Beam holds prefixes as id arrays.
 // This is the accuracy lever that can be applied to FINAL-only decodes.
-function beamSearchIds(logits, T, V, beamWidth, topK) {
+function beamSearchIds(logits, T, V, beamWidth, topK, startFrame = 0) {
   let beams = [{ ids: [], pb: 0, pnb: NEG_INF }];
-  for (let t = 0; t < T; t++) {
+  for (let t = startFrame; t < T; t++) {
     const { idx, val, blankLp } = topKFrame(logits, t * V, V, topK);
     const next = new Map();
     const ensure = (key) => {
@@ -138,11 +129,12 @@ export class Asr {
     );
     const cfg = JSON.parse(readFileSync(path.join(repoRoot, "models/sensevoice/frontend.json"), "utf8"));
     asr.frontend = new SenseVoiceFrontend(cfg);
-    asr.tokens = parseTokens(readFileSync(path.join(repoRoot, "models/sensevoice/tokens.txt"), "utf8"));
+    asr.tokenTable = parseTokenTable(readFileSync(path.join(repoRoot, "models/sensevoice/tokens.txt"), "utf8"));
+    asr.tokens = asr.tokenTable.map;
     return asr;
   }
 
-  async decode(pcm, { beamWidth = 1, topK = 8 } = {}) {
+  async decode(pcm, { beamWidth = 1, topK = 8, hotwordTrie = null, useGate = true } = {}) {
     const started = performance.now();
     const features = this.frontend.computeFeatures(pcm);
     const frontendMs = performance.now() - started;
@@ -160,11 +152,34 @@ export class Asr {
     const dims = logits.dims;
     const T = dims[dims.length - 2];
     const V = dims[dims.length - 1];
-    const ids = beamWidth > 1
-      ? beamSearchIds(logits.data, T, V, beamWidth, topK)
-      : greedyIds(logits.data, T, V);
+    const prefixFrames = Math.max(0, T - features.frames);
+    let text = "";
+    let gated = false;
+    let eventTag = "";
+    if (beamWidth > 1 && !hotwordTrie) {
+      // Unbiased beam search uses the shipped CTC beam path with an empty root trie.
+      const ids = beamSearchIds(logits.data, T, V, beamWidth, topK, prefixFrames);
+      text = normalizeTranscript(tokensToText(ids, this.tokens));
+    } else {
+      const decoded = decodeSenseVoice(logits, this.tokenTable, {
+        prefixFrames,
+        hotwordTrie,
+        beamWidth,
+        topK,
+        withMeta: true
+      });
+      text = normalizeTranscript(decoded.text);
+      gated = Boolean(decoded.gated);
+      eventTag = decoded.eventTag || "";
+      if (!useGate && gated) {
+        // Callers explicitly requesting ungated text fall back to raw greedy.
+        text = normalizeTranscript(tokensToText(greedyIds(logits.data, T, V, prefixFrames), this.tokens));
+      }
+    }
     return {
-      text: tokensToText(ids, this.tokens),
+      text,
+      gated,
+      eventTag,
       inferMs: performance.now() - started,
       frontendMs,
       runMs,

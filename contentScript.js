@@ -1,14 +1,21 @@
 (function () {
-  const { MSG, OVERLAY_CSS } = globalThis.LIVE_SUBS || {
+  const { MSG, DEFAULTS, STORAGE_KEYS } = globalThis.LIVE_SUBS || {
     MSG: {
       APPLY_SETTINGS: "APPLY_SETTINGS",
       DG_TRANSCRIPT: "DG_TRANSCRIPT",
       CLEAR_INTERIM: "CLEAR_INTERIM",
       CLEAR_ALL: "CLEAR_ALL",
-      REMOVE_OVERLAY: "REMOVE_OVERLAY",
       RESET_OVERLAY: "RESET_OVERLAY"
     },
-    OVERLAY_CSS: ""
+    DEFAULTS: {
+      lines: 3,
+      fontSize: 32,
+      opacity: 0.60,
+      showInterim: true
+    },
+    STORAGE_KEYS: {
+      OVERLAY_POSITION: "overlay.position"
+    }
   };
 
   // The committer's action vocabulary. Falling back to the literal keeps this
@@ -36,13 +43,12 @@
   globalThis[BOOT_KEY] = true;
 
   const ROOT_ID = "dg-live-subtitle-overlay";
-  const STYLE_ID = "dg-live-subtitle-style";
 
   const defaults = {
-    lines: 3,
-    fontSize: 32,
-    opacity: 0.45,
-    showInterim: true
+    lines: DEFAULTS.lines,
+    fontSize: DEFAULTS.fontSize,
+    opacity: DEFAULTS.opacity,
+    showInterim: DEFAULTS.showInterim
   };
 
   const state = globalThis[STATE_KEY] || {
@@ -57,6 +63,7 @@
     dragRaf: 0,
     dragPendingX: 0,
     dragPendingY: 0,
+    anchorRaf: 0,
     activeLineId: null,
     activeLineText: "",
     interimTail: "",
@@ -85,9 +92,9 @@
   function loadSavedPosition() {
     const epochAtStart = state.positionEpoch;
     try {
-      chrome.storage?.local?.get("overlay.position", (res) => {
+      chrome.storage?.local?.get(STORAGE_KEYS.OVERLAY_POSITION, (res) => {
         if (chrome.runtime?.lastError) return;
-        const pos = res?.["overlay.position"];
+        const pos = res?.[STORAGE_KEYS.OVERLAY_POSITION];
         if (state.positionEpoch === epochAtStart && isValidPosition(pos) && !state.position) {
           state.position = { centerXRatio: pos.centerXRatio, bottomPx: pos.bottomPx };
           applyPosition();
@@ -101,9 +108,9 @@
   function savePosition(pos) {
     try {
       if (pos) {
-        chrome.storage?.local?.set({ "overlay.position": pos });
+        chrome.storage?.local?.set({ [STORAGE_KEYS.OVERLAY_POSITION]: pos });
       } else {
-        chrome.storage?.local?.remove("overlay.position");
+        chrome.storage?.local?.remove(STORAGE_KEYS.OVERLAY_POSITION);
       }
     } catch {
       // Ignore storage errors in restricted contexts or unit shims.
@@ -134,30 +141,8 @@
   }
 
   function ensureStyle() {
-    if (!OVERLAY_CSS) return;
-    if (state.root && typeof getComputedStyle === "function") {
-      try {
-        const cs = getComputedStyle(state.root);
-        if (cs.getPropertyValue("--dg-styled")?.trim() === "1" && cs.position === "fixed") {
-          return;
-        }
-      } catch {
-        // Fall through to inline <style> injection when computed styles are unavailable.
-      }
-    }
-
-    const existing = document.getElementById(STYLE_ID);
-    if (existing) {
-      if (existing.textContent !== OVERLAY_CSS) {
-        existing.textContent = OVERLAY_CSS;
-      }
-      return;
-    }
-
-    const style = document.createElement("style");
-    style.id = STYLE_ID;
-    style.textContent = OVERLAY_CSS;
-    (document.head || document.documentElement).appendChild(style);
+    // overlay.css is injected via chrome.scripting.insertCSS before this script.
+    // Nothing to duplicate in JS unless a test harness runs without insertCSS.
   }
 
   function applyFullscreenLayer(usePopover, promoteToTop = false) {
@@ -410,7 +395,7 @@
       setRowContent(node, row);
     }
 
-    if (typeof ResizeObserver !== "function" || state.position) {
+    if (typeof ResizeObserver !== "function" || state.position || !getFullscreenElement()) {
       applyPosition();
     }
   }
@@ -451,9 +436,54 @@
     const cleanText = text.trim();
     if (cleanText) {
       state.finalLines.push(cleanText);
-      state.finalLines = state.finalLines.slice(-state.settings.lines);
+      const keep = hasActiveSelection()
+        ? Math.max(state.settings.lines * 4, 20)
+        : state.settings.lines;
+      if (state.finalLines.length > keep) {
+        state.finalLines = state.finalLines.slice(-keep);
+      }
     }
     renderLines();
+    if (!hasActiveSelection() && state.finalLines.length > state.settings.lines) {
+      state.finalLines = state.finalLines.slice(-state.settings.lines);
+    }
+  }
+
+  function findPrimaryVideoRect() {
+    if (typeof document.querySelectorAll !== "function") return null;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const videos = document.querySelectorAll("video");
+    let best = null;
+    let bestArea = 0;
+    for (let i = 0; i < videos.length; i += 1) {
+      const v = videos[i];
+      if (!v.getBoundingClientRect) continue;
+      const r = v.getBoundingClientRect();
+      if (r.width < 120 || r.height < 80) continue;
+      if (r.bottom <= 20 || r.top >= vh - 20 || r.right <= 20 || r.left >= vw - 20) continue;
+      const visW = Math.min(r.right, vw) - Math.max(r.left, 0);
+      const visH = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+      const area = visW * visH;
+      if (area > bestArea) {
+        bestArea = area;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  function scheduleAnchorUpdate() {
+    if (state.position || state.drag || !state.root || getFullscreenElement()) return;
+    if (typeof requestAnimationFrame !== "function") {
+      applyPosition();
+      return;
+    }
+    if (state.anchorRaf) return;
+    state.anchorRaf = requestAnimationFrame(() => {
+      state.anchorRaf = 0;
+      applyPosition();
+    });
   }
 
   function getCachedBoxSize() {
@@ -475,6 +505,29 @@
 
     if (!isValidPosition(state.position)) {
       state.position = null;
+      const vRect = !getFullscreenElement() ? findPrimaryVideoRect() : null;
+      if (vRect) {
+        const clampedLeft = Math.max(0, vRect.left);
+        const clampedRight = Math.min(vw, vRect.right);
+        const visWidth = Math.max(120, clampedRight - clampedLeft);
+        const maxW = Math.min(Math.max(240, visWidth - 24), 1100);
+        const centerX = (clampedLeft + clampedRight) / 2;
+        const padBottom = Math.max(24, Math.min(68, Math.round(vRect.height * 0.12)));
+        const rawBottom = vh - vRect.bottom + padBottom;
+        const maxBottom = Math.max(8, vh - (rect.height || 0) - 8);
+        const bottom = Math.max(8, Math.min(rawBottom, maxBottom));
+
+        state.root.style.maxWidth = `${maxW}px`;
+        state.root.style.left = `${centerX}px`;
+        state.root.style.bottom = `${bottom}px`;
+        state.root.style.top = "auto";
+        state.root.style.transform = "translateX(-50%)";
+        const topEdge = vh - bottom - (rect.height || 0);
+        state.root.classList.toggle("dg-toolbar-bottom", topEdge < 40);
+        return;
+      }
+
+      state.root.style.maxWidth = "";
       state.root.style.left = "";
       state.root.style.top = "";
       state.root.style.bottom = "";
@@ -484,6 +537,7 @@
       return;
     }
 
+    state.root.style.maxWidth = "";
     const halfW = (rect.width || 0) / 2;
     const minCenter = Math.min(vw / 2, halfW + 8);
     const maxCenter = Math.max(vw / 2, vw - halfW - 8);
@@ -491,7 +545,6 @@
     const maxBottom = Math.max(8, vh - (rect.height || 0) - 8);
     const bottom = Math.max(8, Math.min(state.position.bottomPx, maxBottom));
 
-    state.position.bottomPx = bottom;
     state.root.style.left = `${centerX}px`;
     state.root.style.bottom = `${bottom}px`;
     state.root.style.top = "auto";
@@ -651,6 +704,7 @@
     state.boxSize = { width: 0, height: 0, top: 0 };
     applyPosition();
   });
+  window.addEventListener("scroll", scheduleAnchorUpdate, { passive: true });
   window.addEventListener("blur", () => {
     if (state.pendingRender) {
       renderLines();
@@ -771,11 +825,6 @@
   chrome.runtime.onMessage.addListener((message) => {
     if (!message?.type) return;
 
-    if (message.type === MSG.REMOVE_OVERLAY) {
-      removeOverlay();
-      return;
-    }
-
     if (message.type === MSG.RESET_OVERLAY) {
       cancelDrag(false);
       state.dismissed = false;
@@ -836,8 +885,7 @@
       // because the ASR lock orders decodes but not the sends that follow them.
       // Once a line is final, nothing from that line may touch the overlay again.
       if (message.lineId &&
-          (state.finalizedLineId === message.lineId || state.finalizedLineIds.has(message.lineId)) &&
-          action !== ACTION.FINAL) {
+          (state.finalizedLineId === message.lineId || state.finalizedLineIds.has(message.lineId))) {
         return;
       }
 
@@ -849,11 +897,18 @@
         state.interimTail = state.settings.showInterim && message.tail != null ? message.tail : "";
         renderLines();
       } else if (action === ACTION.INTERIM) {
-        if (message.lineId && state.activeLineId !== lineId) {
-          state.activeLineId = lineId;
-          state.activeLineText = "";
+        if (!text && !message.tail) {
+          if (!message.lineId || state.activeLineId === lineId) {
+            state.activeLineText = "";
+            state.interimTail = "";
+          }
+        } else {
+          if (message.lineId && state.activeLineId !== lineId) {
+            state.activeLineId = lineId;
+            state.activeLineText = "";
+          }
+          state.interimTail = state.settings.showInterim ? (message.tail != null ? message.tail : text) : "";
         }
-        state.interimTail = state.settings.showInterim ? (message.tail != null ? message.tail : text) : "";
         renderLines();
       } else if (action === ACTION.FINAL) {
         if (message.lineId) {
